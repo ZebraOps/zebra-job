@@ -293,3 +293,27 @@ def set_run_blocked(run_id: int, detail: dict) -> None:
             "UPDATE job_runs SET status='blocked', detail=%s::jsonb WHERE id=%s AND status='running'",
             (Json(detail), run_id),
         )
+
+
+# ---- 执行记录 TTL ----
+def prune_runs(days: int = 30) -> dict:
+    """清理历史执行记录。保留 running/blocked（还在流程里）与最近 days 天。
+
+    为什么保留 blocked：它代表「等审批的编排」，删了会让人以为流程消失了。
+    """
+    days = max(1, int(days))
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """DELETE FROM job_runs
+               WHERE status IN ('success', 'failed', 'timeout', 'skipped')
+                 AND started_at < now() - (%s || ' days')::interval""",
+            (days,),
+        )
+        runs = cur.rowcount
+        cur.execute(
+            """DELETE FROM job_approvals
+               WHERE status <> 'pending' AND requested_at < now() - (%s || ' days')::interval""",
+            (days,),
+        )
+        approvals = cur.rowcount
+    return {"job_runs": runs, "job_approvals": approvals, "days": days}

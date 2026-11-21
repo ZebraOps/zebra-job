@@ -52,9 +52,17 @@ def _internal_alert_prune(job: dict) -> tuple[bool, int | None, str, dict]:
     return ok, r.status_code, r.text[:500], {"days": days}
 
 
+def _internal_runs_prune(job: dict) -> tuple[bool, int | None, str, dict]:
+    """清理本服务的历史执行记录（数据 TTL）。"""
+    days = int((job.get("body") or {}).get("days", 30))
+    result = store.prune_runs(days)
+    return True, None, str(result), result
+
+
 INTERNAL_TASKS = {
     "noop": _internal_noop,
     "alert.prune": _internal_alert_prune,
+    "jobruns.prune": _internal_runs_prune,
 }
 
 
@@ -257,9 +265,17 @@ def _internal_alert_prune(job: dict) -> tuple[bool, int | None, str, dict]:
     return ok, r.status_code, r.text[:500], {"days": days}
 
 
+def _internal_runs_prune(job: dict) -> tuple[bool, int | None, str, dict]:
+    """清理本服务的历史执行记录（数据 TTL）。"""
+    days = int((job.get("body") or {}).get("days", 30))
+    result = store.prune_runs(days)
+    return True, None, str(result), result
+
+
 INTERNAL_TASKS = {
     "noop": _internal_noop,
     "alert.prune": _internal_alert_prune,
+    "jobruns.prune": _internal_runs_prune,
 }
 
 

@@ -38,6 +38,11 @@ JOBS = [
         "severity": "P2", "notify_alert": True, "concurrency": "forbid",
     },
     {
+        "name": "jobruns.prune-daily", "kind": "cron", "cron": "30 3 * * *",
+        "target_type": "internal", "target": "jobruns.prune", "body": {"days": 30},
+        "severity": "P2", "notify_alert": True, "concurrency": "forbid",
+    },
+    {
         "name": "alert.digest-daily", "kind": "cron", "cron": "0 9 * * *",
         "target_type": "http", "target": f"{ALERT}/alert/api/digest/send?hours=24", "method": "POST",
         "timeout_s": 20, "severity": "P2", "notify_alert": True, "concurrency": "forbid",
