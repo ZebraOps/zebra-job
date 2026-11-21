@@ -41,6 +41,65 @@ INTERNAL_TASKS = {
 }
 
 
+# ---------------------------------------------------------------- 编排：顺序步骤
+def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]:
+    """单步执行：先打 target，再（可选）打 verify 确认效果。"""
+    url = step.get("target") or ""
+    method = str(step.get("method") or "GET").upper()
+    headers = step.get("headers") or {}
+    body = step.get("body") or {}
+    out = {"step": step.get("name") or url, "url": url, "method": method}
+    with httpx.Client(timeout=timeout, follow_redirects=True) as c:
+        if method in ("GET", "DELETE"):
+            r = c.request(method, url, headers=headers)
+        else:
+            r = c.request(method, url, headers={**headers, "Content-Type": "application/json"},
+                          content=json.dumps(body, ensure_ascii=False))
+    out["status_code"] = r.status_code
+    expect = step.get("expect_status")
+    ok = (r.status_code == int(expect)) if expect is not None else (200 <= r.status_code < 300)
+    if not ok:
+        return False, r.status_code, f"HTTP {r.status_code}", out
+
+    verify = step.get("verify") or {}
+    if verify.get("url"):
+        with httpx.Client(timeout=timeout, follow_redirects=True) as c:
+            vr = c.get(verify["url"], headers=verify.get("headers") or {})
+        out["verify_status"] = vr.status_code
+        vexpect = verify.get("expect_status", 200)
+        vok = vr.status_code == int(vexpect) and (not verify.get("contains") or str(verify["contains"]) in vr.text)
+        if not vok:
+            return False, vr.status_code, f"验证失败 HTTP {vr.status_code}", out
+    return True, r.status_code, "", out
+
+
+def _execute_steps(job: dict) -> tuple[bool, int | None, str, dict]:
+    """顺序执行 steps；任何一步失败立刻中止（默认 fail-fast），后续步骤记为 skipped。
+
+    为什么默认中止：编排里「前一步失败了还继续往下走」是自动化事故的头号来源
+    （比如扩容失败后继续摘流量）。要继续必须显式写 on_failure=continue。
+    """
+    steps = job.get("steps") or []
+    results: list[dict] = []
+    for idx, step in enumerate(steps, start=1):
+        if not step.get("target"):
+            results.append({"step": step.get("name") or f"#{idx}", "status": "skipped", "error": "缺少 target"})
+            return False, None, f"第 {idx} 步缺少 target", {"steps": results}
+        try:
+            ok, code, err, detail = _step_http(step, float(job["timeout_s"]))
+        except Exception as exc:  # noqa: BLE001
+            ok, code, err, detail = False, None, f"{type(exc).__name__}: {exc}"[:300], {"step": step.get("name")}
+        results.append({**detail, "index": idx, "status": "success" if ok else "failed", "error": err})
+        if not ok:
+            if str(step.get("on_failure") or "stop") == "continue":
+                continue
+            for offset, rest in enumerate(steps[idx:], start=idx + 1):
+                results.append({"index": offset, "step": rest.get("name") or "?", "status": "skipped",
+                                "error": "前序步骤失败，未执行"})
+            return False, code, f"第 {idx} 步失败：{err}", {"steps": results}
+    return True, 200, "", {"steps": results}
+
+
 # ---------------------------------------------------------------- 执行
 def _run_http(job: dict) -> tuple[bool, int | None, str, dict]:
     url = job["target"]
@@ -58,6 +117,8 @@ def _run_http(job: dict) -> tuple[bool, int | None, str, dict]:
 
 
 def _execute_once(job: dict) -> tuple[bool, int | None, str, dict]:
+    if job.get("steps"):
+        return _execute_steps(job)
     if job["target_type"] == "internal":
         fn = INTERNAL_TASKS.get(job["target"])
         if not fn:

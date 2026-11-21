@@ -124,10 +124,12 @@ class JobBody(BaseModel):
     interval_s: int = Field(default=60, ge=1, le=86400 * 30)
     timezone: str = "Asia/Shanghai"
     target_type: str = Field(default="http", pattern="^(http|internal)$")
-    target: str
+    target: str = ""
     method: str = "POST"
     headers: dict[str, str] = Field(default_factory=dict)
     body: dict[str, Any] = Field(default_factory=dict)
+    # 编排模式：非空则按步骤顺序执行，忽略 target
+    steps: list[dict[str, Any]] = Field(default_factory=list)
     timeout_s: int = Field(default=60, ge=1, le=3600)
     max_retries: int = Field(default=0, ge=0, le=10)
     retry_backoff_s: int = Field(default=30, ge=0, le=3600)

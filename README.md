@@ -123,10 +123,45 @@ python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128   # 幂等，已
 另外探测 tick 从「服务自己起线程」变成「外部驱动」，重启 ZebraAlert 不会再出现
 「线程没起来但服务看着是健康的」这种假象。
 
+## 六点八、任务编排（顺序步骤）
+
+一个任务可以有 `steps`：非空时按顺序执行，忽略 `target`。每步可带 `verify`，
+用一次检查确认「动作做了」并且「效果达成了」。
+
+```bash
+curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d '{
+  "name": "nightly-check", "kind": "cron", "cron": "0 2 * * *",
+  "target_type": "http", "target": "", "timeout_s": 10, "severity": "P1",
+  "steps": [
+    {"name": "1-探活", "target": "http://127.0.0.1:4127/health", "method": "GET"},
+    {"name": "2-清理", "target": "http://127.0.0.1:4127/alert/api/maintenance/prune?days=30", "method": "POST",
+     "verify": {"url": "http://127.0.0.1:4127/health", "expect_status": 200}},
+    {"name": "3-汇总", "target": "http://127.0.0.1:4127/alert/api/stats", "method": "GET"}
+  ]
+}'
+```
+
+| 字段 | 说明 |
+|---|---|
+| `name` | 步骤名（出现在执行记录里） |
+| `target` / `method` / `headers` / `body` | 这一步要打的请求 |
+| `expect_status` | 期望状态码（默认 2xx） |
+| `verify` | 动作之后再做一次检查：`{url, expect_status, contains}`，不通过则算这一步失败 |
+| `on_failure` | `stop`（默认，中止后续）或 `continue` |
+
+**三条硬规则**：
+
+1. **默认 fail-fast**：前一步失败，后续步骤记 `skipped` 并注明「前序步骤失败，未执行」。
+   「失败了还继续往下走」是自动化事故的头号来源（扩容失败还继续摘流量）。
+2. **动作成功 ≠ 效果达成**：只判 HTTP 200 不够，重要步骤要带 `verify`。
+   实测：一个返回 200 的动作，验证期望 500 → 记为「验证失败 HTTP 200」。
+3. **人工审批节点不在这里**：审批属于 ZebraAgent 的 runbook 能力；
+   需要审批时，把「调 ZebraAgent 审批接口」作为一个 step，而不是在调度器里实现等待。
+
 ## 七、已知限制（诚实清单）
 
 1. **无 UI**：只能通过 API 管理任务，后台页面在 P1。
-2. **无 DAG 编排**：多步骤/依赖/审批节点属于 runbook（ZebraAgent），这里只有单任务。
+2. **编排只有「顺序 + 失败中止」**：没有并发分支、条件判断、循环；人工审批节点仍属 ZebraAgent。
 3. **cron 只支持 5 段**：不支持秒级（`@every` 用 interval 表达）、不支持 6 段、不支持 `L/W/#` 语法。
 4. **`replace` 只是标记，不是真杀**：Python 线程无法强杀，只能把旧记录标 `skipped` 并继续。
 5. **`catch_up` 语义是「立刻补一次」**：不是严格按历史每个时间点补齐（避免重启后雪崩）。

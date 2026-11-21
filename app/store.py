@@ -71,14 +71,14 @@ def create_job(body: dict, next_run_at: datetime | None) -> dict:
     with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
             """INSERT INTO jobs (name, kind, cron, interval_s, timezone, target_type, target, method,
-                                 headers, body, timeout_s, max_retries, retry_backoff_s, concurrency,
+                                 headers, body, steps, timeout_s, max_retries, retry_backoff_s, concurrency,
                                  misfire_policy, severity, notify_alert, enabled, owner, next_run_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                RETURNING *""",
             (body["name"], body["kind"], body.get("cron", ""), body.get("interval_s", 60),
              body.get("timezone", "Asia/Shanghai"), body.get("target_type", "http"), body["target"],
              body.get("method", "POST"), Json(body.get("headers") or {}), Json(body.get("body") or {}),
-             body.get("timeout_s", 60), body.get("max_retries", 0), body.get("retry_backoff_s", 30),
+             Json(body.get("steps") or []), body.get("timeout_s", 60), body.get("max_retries", 0), body.get("retry_backoff_s", 30),
              body.get("concurrency", "forbid"), body.get("misfire_policy", "skip"),
              body.get("severity", "P1"), body.get("notify_alert", True), body.get("enabled", True),
              body.get("owner", "platform"), next_run_at),
@@ -88,12 +88,12 @@ def create_job(body: dict, next_run_at: datetime | None) -> dict:
 
 def update_job(job_id: int, body: dict, next_run_at: datetime | None = None) -> dict | None:
     allowed = ("name", "kind", "cron", "interval_s", "timezone", "target_type", "target", "method",
-               "headers", "body", "timeout_s", "max_retries", "retry_backoff_s", "concurrency",
+               "headers", "body", "steps", "timeout_s", "max_retries", "retry_backoff_s", "concurrency",
                "misfire_policy", "severity", "notify_alert", "enabled")
     sets, args = [], []
     for k in allowed:
         if k in body:
-            if k in ("headers", "body"):
+            if k in ("headers", "body", "steps"):
                 sets.append(f"{k} = %s::jsonb")
                 args.append(Json(body[k] or {}))
             else:

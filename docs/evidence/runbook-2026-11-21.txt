@@ -1,0 +1,11 @@
+=== 任务编排（顺序步骤）验收 2026-11-21 ===
+
+场景1 fail-fast：run #726 failed
+  1 1-健康检查 -> success 
+  2 2-必失败步骤 -> failed HTTP 502
+  3 3-不应执行 -> skipped 前序步骤失败，未执行
+
+场景2 全部成功：两步 success（runbook-demo-ok）
+场景3 验证门禁：动作返回 HTTP 200，verify 期望 500 → run failed「验证失败 HTTP 200」
+
+结论：默认失败中止、后续步骤标 skipped、验证不通过也会判失败。
