@@ -1,0 +1,28 @@
+=== 调度收编验收（2026-11-21）===
+
+1) ZebraAlert 关闭内置线程，改由 ZebraJob 驱动
+2026-11-21 09:19:12,855 INFO zebraalert 内置调度已关闭：探测与升级改由 ZebraJob 驱动
+
+2) 标准任务（ZebraJob 库）
+ id |       name        |   kind   |   freq    |                         target                          | last_status 
+----+-------------------+----------+-----------+---------------------------------------------------------+-------------
+  4 | alert.probe.tick  | interval | 5         | http://127.0.0.1:4127/alert/api/probes/tick             | success
+  5 | alert.escalate    | interval | 30        | http://127.0.0.1:4127/alert/api/escalate/run?minutes=10 | success
+  6 | alert.prune-daily | cron     | 0 3 * * * | alert.prune                                             | unknown
+  7 | alert.health.ping | interval | 60        | http://127.0.0.1:4127/health                            | unknown
+(4 rows)
+
+3) probe.tick 由 ZebraJob 执行（最近 3 次）
+job-b success 200 {"ran":1,"skipped":"","fired":[],"resolved":[]}
+job-b success 200 {"ran":0,"skipped":"locked","fired":[],"resolved":[]}
+job-b success 200 {"ran":0,"skipped":"locked","fired":[],"resolved":[]}
+
+4) 探测信号由 tick 触发并自动恢复
+target: jobdriven-tcp-check last_status=ok fail_streak=0 ok_streak=5
+alert #10 Probe jobdriven-tcp-check failed severity=P1 signal_kind=probe status=resolved repeat=5
+
+5) 过程中发现的两个问题
+   a) kill -9 留下 running 记录会让 concurrency=forbid 永久卡死 → 已加僵尸收割（>120s 标 timeout）
+   b) 迁移 002 的 CHECK 白名单没有包含 003 才引入的 probe → 老库重放时服务起不来 → 已把 probe 并入 002
+
+   期间 ZebraAlert 重启窗口内 ZebraJob 记录到若干 502（预期内，任务失败回路正常触发）

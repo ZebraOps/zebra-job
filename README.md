@@ -102,6 +102,27 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 4128
 | `noop` | 空任务 | 验证调度链路 |
 | `alert.prune` | 调 ZebraAlert `/alert/api/maintenance/prune?days=N` | 清理已恢复告警/事件/通知/探测记录 |
 
+## 六点五、平台标准任务（调度收编）
+
+原本散在 ZebraAlert 里的两处定时线程（探测 tick 5s、升级扫描 30s）已收编为 ZebraJob 任务，
+`ZEBRA_ALERT_INTERNAL_SCHED=0` 关掉内置线程，执行历史统一落在 `job_runs`。
+
+```bash
+python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128   # 幂等，已存在的会跳过
+```
+
+| 任务 | 频率 | 目标 |
+|---|---|---|
+| `alert.probe.tick` | 5s | `POST /alert/api/probes/tick`（执行到期探测目标） |
+| `alert.escalate` | 30s | `POST /alert/api/escalate/run?minutes=10`（P0 未确认升级） |
+| `alert.prune-daily` | 每天 03:00 | 内建 `alert.prune`（清理已恢复告警/事件/通知/探测记录） |
+| `alert.health.ping` | 60s | `GET /alert/health`（平台自检，故障回落成告警） |
+
+**为什么值得收编**：线程版调度「这一轮跑没跑、跑了多久、失败几次」在日志里翻；
+收编后每次执行都是一行 `job_runs`，带实例、attempt、耗时、输出。
+另外探测 tick 从「服务自己起线程」变成「外部驱动」，重启 ZebraAlert 不会再出现
+「线程没起来但服务看着是健康的」这种假象。
+
 ## 七、已知限制（诚实清单）
 
 1. **无 UI**：只能通过 API 管理任务，后台页面在 P1。
