@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -242,8 +242,18 @@ class DecideBody(BaseModel):
 
 
 @app.post("/job/api/approvals/{approval_id}/decide")
-def decide(approval_id: int, body: DecideBody) -> dict:
-    ap = store.decide_approval(approval_id, body.approve, body.actor, body.reason)
+def decide(approval_id: int, body: DecideBody,
+           x_user_name: str | None = Header(default=None),
+           x_user_id: str | None = Header(default=None)) -> dict:
+    """审批决定。
+
+    身份来源：**优先用网关注入的 X-User-Name**（客户端无法伪造，网关会先剔除同名字段）；
+    只有绕过网关直连时才退回请求体里的 actor —— 这种情况仅限本地开发。
+    """
+    actor = x_user_name or body.actor
+    if x_user_id:
+        actor = f"{actor}({x_user_id})"
+    ap = store.decide_approval(approval_id, body.approve, actor, body.reason)
     if not ap:
         raise HTTPException(status_code=409, detail="审批不存在或已被处理")
     # 通过后继续执行；拒绝则把剩余步骤标 skipped

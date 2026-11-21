@@ -1,0 +1,16 @@
+=== 审批权限边界验收 2026-11-21 ===
+
+权限点：
+  313 GET  /job/api/approvals            → 角色 3、4
+  314 POST /job/api/approvals/{id}/decide → 仅角色 4（基础设施高危）
+
+实测（经网关 4121）：
+  role=3 运维   GET  approvals        -> 200
+  role=3 运维   POST decide           -> 403 {"message":"权限不足，无法访问该资源"}
+  role=4 高危   POST decide           -> 200
+
+身份可信性：
+  请求体 actor="fake-admin"（伪造）→ 落库 decided_by = zz-risk(939)
+  即：审批人取网关注入的 X-User-Name/X-User-Id，请求体里的 actor 被忽略
+
+结论：装了审批，也锁了门——没权限的人连批准按钮的接口都调不通。

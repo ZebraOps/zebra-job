@@ -214,6 +214,32 @@ curl -X POST localhost:4128/job/api/jobs/by-name/runbook-param-demo/run \
 ZebraAlert 的 playbook 会自动带上：`alert_id` / `alert_name` / `severity` / `service` /
 `entity` / `entity_kind` / `entity_id` / `environment` / `signal_kind` / `summary`。
 
+## 六点九九七、审批的权限边界
+
+审批不是「谁点都算」。权限由平台既有 RBAC + 网关执行：
+
+| URI | 权限点 | 谁能做 |
+|---|---|---|
+| `GET /job/api/approvals` | `job 查询 approvals` | 基础设施只读(2) / 运维(3) / 高危(4) |
+| `POST /job/api/approvals/{id}/decide` | `job 审批 approve/reject` | **仅 基础设施高危(4)** |
+
+实测：
+
+```
+role=3(运维)  GET  /job/api/approvals              -> 200
+role=3(运维)  POST /job/api/approvals/12/decide    -> 403 权限不足
+role=4(高危)  POST /job/api/approvals/12/decide    -> 200
+```
+
+**审批人身份取网关注入的 `X-User-Name` / `X-User-Id`**，不是请求体里的 `actor`：
+
+```
+请求体伪造 actor="fake-admin" → 落库 decided_by = zz-risk(939)
+```
+
+网关会先剔除客户端传来的同名头再注入，所以这两个头在正常链路里不可伪造。
+只有绕过网关直连（本地调试）时才退回请求体里的 actor —— 生产部署必须把所有入口收敛到网关。
+
 ## 七、已知限制（诚实清单）
 
 1. **无 UI**：只能通过 API 管理任务，后台页面在 P1。
