@@ -1,0 +1,124 @@
+# ZebraJob
+
+ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、执行留痕。
+
+**边界（刻意做窄）**：ZebraJob 只负责「按计划把请求打出去」。
+- 不做业务逻辑：任务体在各业务服务（HTTP 接口 / 内部函数），调度器不碰数据库业务表。
+- 不做编排引擎：多步骤、依赖、审批、回滚属于 ZebraAgent 的 runbook（预案库），ZebraJob 只负责「按计划启动 runbook」。
+- 不做可视化拖拽、分布式分片、跨机房主备——没有对应场景。
+
+## 一、解决什么问题
+
+平台里原本有三处各写一套定时逻辑（告警探测 tick、告警升级扫描、CICD 的 K8s CronJob 管理），
+没有统一执行历史，出问题只能翻日志。ZebraJob 把「按时触发」这件事收敛成一层。
+
+同时它顺手解决了两个真实痛点：
+1. **任务挂了没人知道** → 失败直接灌进 ZebraAlert，走同一套告警去重/静默/升级/推送；恢复时自动发 resolved。
+2. **数据没有生命周期** → `alert.prune` 内建任务每天清理已恢复告警与执行记录。
+
+## 二、核心机制
+
+| 机制 | 做法 | 为什么 |
+|---|---|---|
+| **选主** | `job_locks` 行级租约（holder + expires_at） | 多副本只让一个调度；宕机后租约过期，另一个立刻接手 |
+| **防双跑** | `UPDATE jobs SET next_run_at=新值 WHERE next_run_at=我读到的那一版` | 乐观抢占，比「应该只有一个实例」可靠 |
+| **错过执行** | `misfire_policy`：`skip`（默认）/ `run_once` / `catch_up` | 重启后不要把 3 小时前的任务一次性全放出来 |
+| **并发策略** | `forbid`（跳过并留痕）/ `allow` / `replace` | 「上一轮还没跑完」必须有明确答案，不能靠运气 |
+| **僵尸清理** | running 超过 N 秒（≥120s）自动标 `timeout` | 进程被 `kill -9` 不会写结束状态，否则 forbid 任务会被永久卡死（实测踩到） |
+| **重试** | `max_retries` + `retry_backoff_s`，每次尝试单独记 `attempt` | 重试要能看到「第几次」 |
+| **cron** | 自研 5 段解析，绑定 `Asia/Shanghai` | 少一个部署期依赖；时区必须显式，否则「每天 3 点」会变成 UTC 3 点 |
+
+## 三、数据模型
+
+| 表 | 用途 |
+|---|---|
+| `jobs` | 任务定义：cron/interval/once、目标、超时、重试、并发/错过策略、下次执行时间 |
+| `job_runs` | 每次执行的记录：实例、scheduled_at、attempt、状态、耗时、输出、错误 |
+| `job_locks` | 选主租约 |
+| `v_job_health` | 24h 成功/失败计数（看板用） |
+
+## 四、API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/job/health` | 健康检查（含 DB） |
+| GET | `/job/api/status` | 当前实例、tick、leader 租约 |
+| GET/POST | `/job/api/jobs` | 列出 / 新建 |
+| PATCH/DELETE | `/job/api/jobs/{id}` | 修改（会重算下次执行时间）/ 删除 |
+| POST | `/job/api/jobs/{id}/run` | 立即执行一次（同步返回结果，排障用） |
+| GET | `/job/api/jobs/{id}/runs` | 该任务的执行记录 |
+| GET | `/job/api/runs` | 全局最近执行记录（带任务名） |
+| POST | `/job/api/tick` | 手动跑一次调度（会走选主与抢占） |
+
+### 示例：每 3 秒探一次告警平台健康
+
+```bash
+curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d '{
+  "name": "alert-health-ping", "kind": "interval", "interval_s": 3,
+  "target_type": "http", "target": "http://127.0.0.1:4127/health", "method": "GET",
+  "timeout_s": 5, "severity": "P2", "notify_alert": false, "concurrency": "allow"
+}'
+```
+
+### 示例：每天 3 点清理告警数据
+
+```bash
+curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d '{
+  "name": "alert-prune-daily", "kind": "cron", "cron": "0 3 * * *",
+  "target_type": "internal", "target": "alert.prune", "body": {"days": 30},
+  "severity": "P2", "notify_alert": true
+}'
+```
+
+## 五、运行
+
+```bash
+# 建库（一次性）
+docker exec zebra-pg psql -U zebra -d postgres -c "CREATE DATABASE zebra_job;"
+
+# 起服务（本机 4128）
+export ZEBRA_JOB_DSN="postgresql://zebra:<pwd>@127.0.0.1:15432/zebra_job"
+export ZEBRA_JOB_AUTOINIT=1
+export ZEBRA_JOB_INSTANCE="job-a"        # 多副本时必须各不一样
+python -m uvicorn app.main:app --host 127.0.0.1 --port 4128
+```
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `ZEBRA_JOB_DSN` | 本机 zebra_job | 主库 |
+| `ZEBRA_JOB_TICK` | 5 | 调度扫描间隔（秒） |
+| `ZEBRA_JOB_LEADER_TTL` | 15 | 选主租约（秒），宕机后最多这么久被接管 |
+| `ZEBRA_JOB_INSTANCE` | 主机名-pid | 实例标识，多副本必须唯一 |
+| `ZEBRA_JOB_MISFIRE_GRACE` | 120 | 迟多少秒算 misfire |
+| `ZEBRA_JOB_WORKERS` | 8 | 线程池大小 |
+| `ZEBRA_JOB_ALERT_URL` | `http://127.0.0.1:4127` | 失败信号送去哪（ZebraAlert） |
+| `ZEBRA_JOB_ALERT_TOKEN` | 空 | ZebraAlert 入站令牌 |
+| `ZEBRA_JOB_AUTOINIT` | 0 | 启动时自动建表 |
+
+## 六、内建任务
+
+| target | 作用 | 说明 |
+|---|---|---|
+| `noop` | 空任务 | 验证调度链路 |
+| `alert.prune` | 调 ZebraAlert `/alert/api/maintenance/prune?days=N` | 清理已恢复告警/事件/通知/探测记录 |
+
+## 七、已知限制（诚实清单）
+
+1. **无 UI**：只能通过 API 管理任务，后台页面在 P1。
+2. **无 DAG 编排**：多步骤/依赖/审批节点属于 runbook（ZebraAgent），这里只有单任务。
+3. **cron 只支持 5 段**：不支持秒级（`@every` 用 interval 表达）、不支持 6 段、不支持 `L/W/#` 语法。
+4. **`replace` 只是标记，不是真杀**：Python 线程无法强杀，只能把旧记录标 `skipped` 并继续。
+5. **`catch_up` 语义是「立刻补一次」**：不是严格按历史每个时间点补齐（避免重启后雪崩）。
+6. **执行输出截断 4KB**：大日志请落各自系统，任务记录只留摘要。
+7. **没有任务级配额/租户隔离**：`tenant_id` 字段已占位，未启用。
+8. **多副本共享同一 DB 是前提**：跨机房/跨库部署不在设计范围内。
+
+## 八、与其它项目的关系
+
+```
+ZebraJob（调度）──HTTP──► ZebraAlert（探测 tick / 摘要 / 清理）
+            └────HTTP──► ZebraAgent（runbook 触发，P2）
+            └────HTTP──► ZebraCICD（定时发布/巡检，P1）
+
+任务失败 ──► POST /alert/api/ingest/generic（signal_kind=job_failure）──► 告警链路
+```

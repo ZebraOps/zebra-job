@@ -1,0 +1,237 @@
+"""数据访问：作业 CRUD、选主、抢占、执行记录。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import psycopg2.extras
+from psycopg2.extras import Json
+
+from .config import settings
+from .db import conn
+
+LEADER_LOCK = "scheduler-leader"
+
+
+# ---------------------------------------------------------------- 选主
+def try_become_leader() -> bool:
+    """行级租约选主：持有者未过期就抢不到；过期立刻可抢（宕机不会被永久占住）。"""
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(seconds=settings.leader_ttl_seconds)
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """INSERT INTO job_locks (name, holder, acquired_at, expires_at)
+               VALUES (%s, %s, %s, %s)
+               ON CONFLICT (name) DO UPDATE
+                 SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at,
+                     acquired_at = CASE WHEN job_locks.holder = EXCLUDED.holder
+                                        THEN job_locks.acquired_at ELSE EXCLUDED.acquired_at END
+                 WHERE job_locks.holder = EXCLUDED.holder OR job_locks.expires_at < now()
+               RETURNING holder""",
+            (LEADER_LOCK, settings.instance_id, now, expires),
+        )
+        row = cur.fetchone()
+        return bool(row and row[0] == settings.instance_id)
+
+
+def leader_info() -> dict | None:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM job_locks WHERE name=%s", (LEADER_LOCK,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def release_leader() -> None:
+    with conn() as c, c.cursor() as cur:
+        cur.execute("DELETE FROM job_locks WHERE name=%s AND holder=%s", (LEADER_LOCK, settings.instance_id))
+
+
+# ---------------------------------------------------------------- 作业
+def list_jobs() -> list[dict]:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM jobs ORDER BY id")
+        return [dict(r) for r in cur.fetchall()]
+
+
+def get_job(job_id: int) -> dict | None:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM jobs WHERE id=%s", (job_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def get_job_by_name(name: str) -> dict | None:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM jobs WHERE name=%s", (name,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def create_job(body: dict, next_run_at: datetime | None) -> dict:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """INSERT INTO jobs (name, kind, cron, interval_s, timezone, target_type, target, method,
+                                 headers, body, timeout_s, max_retries, retry_backoff_s, concurrency,
+                                 misfire_policy, severity, notify_alert, enabled, owner, next_run_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               RETURNING *""",
+            (body["name"], body["kind"], body.get("cron", ""), body.get("interval_s", 60),
+             body.get("timezone", "Asia/Shanghai"), body.get("target_type", "http"), body["target"],
+             body.get("method", "POST"), Json(body.get("headers") or {}), Json(body.get("body") or {}),
+             body.get("timeout_s", 60), body.get("max_retries", 0), body.get("retry_backoff_s", 30),
+             body.get("concurrency", "forbid"), body.get("misfire_policy", "skip"),
+             body.get("severity", "P1"), body.get("notify_alert", True), body.get("enabled", True),
+             body.get("owner", "platform"), next_run_at),
+        )
+        return dict(cur.fetchone())
+
+
+def update_job(job_id: int, body: dict, next_run_at: datetime | None = None) -> dict | None:
+    allowed = ("name", "kind", "cron", "interval_s", "timezone", "target_type", "target", "method",
+               "headers", "body", "timeout_s", "max_retries", "retry_backoff_s", "concurrency",
+               "misfire_policy", "severity", "notify_alert", "enabled")
+    sets, args = [], []
+    for k in allowed:
+        if k in body:
+            if k in ("headers", "body"):
+                sets.append(f"{k} = %s::jsonb")
+                args.append(Json(body[k] or {}))
+            else:
+                sets.append(f"{k} = %s")
+                args.append(body[k])
+    if next_run_at is not None:
+        sets.append("next_run_at = %s")
+        args.append(next_run_at)
+    if not sets:
+        return get_job(job_id)
+    args.append(job_id)
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(f"UPDATE jobs SET {', '.join(sets)}, updated_at=now() WHERE id=%s RETURNING *", args)
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def delete_job(job_id: int) -> bool:
+    with conn() as c, c.cursor() as cur:
+        cur.execute("DELETE FROM jobs WHERE id=%s", (job_id,))
+        return cur.rowcount > 0
+
+
+def due_jobs(limit: int = 50) -> list[dict]:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """SELECT * FROM jobs
+               WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= now()
+               ORDER BY next_run_at ASC LIMIT %s""",
+            (limit,),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def claim(job_id: int, expected_next: datetime, new_next: datetime) -> bool:
+    """乐观抢占：只有 next_run_at 还是我读到的那一版才成功，多副本不会双跑。"""
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """UPDATE jobs SET next_run_at=%s, last_run_at=now(), updated_at=now()
+               WHERE id=%s AND next_run_at=%s AND enabled""",
+            (new_next, job_id, expected_next),
+        )
+        return cur.rowcount == 1
+
+
+def advance(job_id: int, new_next: datetime) -> None:
+    with conn() as c, c.cursor() as cur:
+        cur.execute("UPDATE jobs SET next_run_at=%s, updated_at=now() WHERE id=%s", (new_next, job_id))
+
+
+def set_last_status(job_id: int, status: str) -> None:
+    with conn() as c, c.cursor() as cur:
+        cur.execute("UPDATE jobs SET last_status=%s, updated_at=now() WHERE id=%s", (status, job_id))
+
+
+# ---------------------------------------------------------------- 执行记录
+def start_run(job_id: int, scheduled_at: datetime | None, attempt: int = 1) -> int:
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """INSERT INTO job_runs (job_id, instance_id, scheduled_at, status, attempt)
+               VALUES (%s, %s, %s, 'running', %s) RETURNING id""",
+            (job_id, settings.instance_id, scheduled_at, attempt),
+        )
+        return int(cur.fetchone()[0])
+
+
+def finish_run(run_id: int, status: str, status_code: int | None = None, output: str = "",
+               error: str = "", detail: dict | None = None) -> None:
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """UPDATE job_runs
+               SET status=%s, finished_at=now(), status_code=%s, output=%s, error=%s,
+                   detail=%s::jsonb,
+                   duration_ms = EXTRACT(EPOCH FROM (now() - started_at)) * 1000
+               WHERE id=%s""",
+            (status, status_code, output[:4000], error[:2000], Json(detail or {}), run_id),
+        )
+
+
+def record_skipped(job_id: int, scheduled_at: datetime | None, reason: str) -> None:
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """INSERT INTO job_runs (job_id, instance_id, scheduled_at, status, attempt, error,
+                                     finished_at, duration_ms)
+               VALUES (%s, %s, %s, 'skipped', 1, %s, now(), 0)""",
+            (job_id, settings.instance_id, scheduled_at, reason[:500]),
+        )
+
+
+def running_count(job_id: int) -> int:
+    with conn() as c, c.cursor() as cur:
+        cur.execute("SELECT count(*) FROM job_runs WHERE job_id=%s AND status='running'", (job_id,))
+        return int(cur.fetchone()[0])
+
+
+def interrupt_running(job_id: int, reason: str) -> None:
+    """replace 并发策略：把还在 running 的记录标成 skipped（线程无法强杀，只能标记 + 记录）。"""
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """UPDATE job_runs SET status='skipped', finished_at=now(),
+                      error = COALESCE(NULLIF(error,''), %s)
+               WHERE job_id=%s AND status='running'""",
+            (reason[:500], job_id),
+        )
+
+
+def recent_runs(job_id: int, limit: int = 20) -> list[dict]:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            "SELECT * FROM job_runs WHERE job_id=%s ORDER BY started_at DESC LIMIT %s",
+            (job_id, max(1, min(limit, 200))),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def all_recent_runs(limit: int = 50) -> list[dict]:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """SELECT r.*, j.name AS job_name FROM job_runs r JOIN jobs j ON j.id=r.job_id
+               ORDER BY r.started_at DESC LIMIT %s""",
+            (max(1, min(limit, 500)),),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+# ---- 僵尸执行记录清理 ----
+def reap_stale_runs(max_age_s: int = 900) -> int:
+    """把失联实例留下的 running 记录标记为 timeout。
+
+    为什么必须有：进程被 kill -9 时不会写结束状态，那条 running 会永久占住
+    concurrency=forbid 的槽位，导致该任务从此再也不跑（实测踩到过）。
+    """
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """UPDATE job_runs
+               SET status='timeout', finished_at=now(),
+                   error = CASE WHEN error = '' THEN '实例失联：running 超过 %s 秒未结束' ELSE error END
+               WHERE status='running' AND started_at < now() - (%s || ' seconds')::interval""",
+            (max_age_s, max_age_s),
+        )
+        return cur.rowcount

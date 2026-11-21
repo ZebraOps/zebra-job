@@ -1,0 +1,210 @@
+"""ZebraJob API + 调度循环。
+
+职责边界（写死在代码里，防止长歪）：
+- 只负责「到点触发」，不承载业务逻辑；
+- 多副本靠 job_locks 行租约选主，靠 next_run_at 乐观抢占防双跑；
+- 错过执行按 job 的 misfire_policy 处理，默认 skip 并留痕。
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from . import cron as cron_mod
+from . import db, runner, store
+from .config import settings
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("zebrajob")
+
+_stop = threading.Event()
+_pool = ThreadPoolExecutor(max_workers=settings.max_workers, thread_name_prefix="job")
+
+
+# ---------------------------------------------------------------- 调度循环
+def _compute_next(job: dict, now: datetime) -> datetime | None:
+    kind = job["kind"]
+    if kind == "interval":
+        return now + timedelta(seconds=int(job["interval_s"]))
+    if kind == "cron":
+        return cron_mod.next_run(job["cron"], now, job.get("timezone") or "Asia/Shanghai")
+    return None  # once
+
+
+def scheduler_tick() -> dict:
+    if not store.try_become_leader():
+        return {"leader": False}
+
+    # 先清理僵尸执行记录（kill -9 留下的 running），否则 forbid 策略会把任务永久卡死
+    reaped = store.reap_stale_runs(max(120, settings.tick_seconds * 10))
+
+    now = datetime.now(timezone.utc)
+    dispatched, skipped, misfired = [], [], []
+    for job in store.due_jobs():
+        job_id = int(job["id"])
+        scheduled = job["next_run_at"]
+        nxt = _compute_next(job, now)
+        late = (now - scheduled).total_seconds()
+
+        if late > settings.misfire_grace_seconds and job["misfire_policy"] == "skip":
+            store.record_skipped(job_id, scheduled, f"misfire：迟 {int(late)}s 超宽限，按 skip 策略跳过")
+            store.set_last_status(job_id, "skipped")
+            store.advance(job_id, nxt)
+            misfired.append(job["name"])
+            continue
+
+        if not store.claim(job_id, scheduled, nxt):  # 另一副本已抢到
+            continue
+        if job["kind"] == "once":
+            store.update_job(job_id, {"enabled": False})
+        _pool.submit(runner.execute, job, scheduled)
+        dispatched.append(job["name"])
+
+    return {"leader": True, "dispatched": dispatched, "misfired": misfired, "reaped": reaped}
+
+
+def _loop() -> None:
+    log.info("调度循环启动：instance=%s tick=%ss ttl=%ss", settings.instance_id,
+             settings.tick_seconds, settings.leader_ttl_seconds)
+    while not _stop.wait(settings.tick_seconds):
+        try:
+            scheduler_tick()
+        except Exception as exc:  # noqa: BLE001 —— 调度线程不能死
+            log.warning("tick 异常: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if settings.autoinit:
+        db.init_schema()
+    t = threading.Thread(target=_loop, name="zebrajob-scheduler", daemon=True)
+    t.start()
+    yield
+    _stop.set()
+    store.release_leader()
+
+
+app = FastAPI(title="ZebraJob", version="0.1.0", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------- 健康与状态
+@app.get("/job/health")
+def health() -> dict:
+    try:
+        db.ping()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={"status": "degraded", "db": str(exc)})
+    return {"status": "ok", "db": True, "service": "zebrajob", "instance": settings.instance_id}
+
+
+@app.get("/job/api/status")
+def status() -> dict:
+    return {"instance": settings.instance_id, "tick_seconds": settings.tick_seconds,
+            "leader": store.leader_info(), "workers": settings.max_workers}
+
+
+@app.get("/job/api/jobs")
+def list_jobs() -> dict:
+    return {"items": store.list_jobs()}
+
+
+class JobBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    kind: str = Field(pattern="^(cron|interval|once)$")
+    cron: str = ""
+    interval_s: int = Field(default=60, ge=1, le=86400 * 30)
+    timezone: str = "Asia/Shanghai"
+    target_type: str = Field(default="http", pattern="^(http|internal)$")
+    target: str
+    method: str = "POST"
+    headers: dict[str, str] = Field(default_factory=dict)
+    body: dict[str, Any] = Field(default_factory=dict)
+    timeout_s: int = Field(default=60, ge=1, le=3600)
+    max_retries: int = Field(default=0, ge=0, le=10)
+    retry_backoff_s: int = Field(default=30, ge=0, le=3600)
+    concurrency: str = Field(default="forbid", pattern="^(allow|forbid|replace)$")
+    misfire_policy: str = Field(default="skip", pattern="^(skip|run_once|catch_up)$")
+    severity: str = Field(default="P1", pattern="^(P0|P1|P2)$")
+    notify_alert: bool = True
+    enabled: bool = True
+    owner: str = "platform"
+
+
+def _validate_cron(body: dict) -> None:
+    if body.get("kind") == "cron":
+        try:
+            cron_mod.Cron(body["cron"])
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"cron 非法: {exc}") from exc
+    if body.get("kind") == "internal" and body.get("target_type") != "internal":
+        pass
+
+
+@app.post("/job/api/jobs", status_code=201)
+def create_job(body: JobBody) -> dict:
+    data = body.model_dump()
+    _validate_cron(data)
+    if data["kind"] == "interval" and data["interval_s"] < 1:
+        raise HTTPException(status_code=400, detail="interval_s 必须 >= 1")
+    now = datetime.now(timezone.utc)
+    nxt = _compute_next({**data, "id": 0}, now) if data["kind"] != "once" else now
+    if store.get_job_by_name(data["name"]):
+        raise HTTPException(status_code=409, detail="同名任务已存在")
+    return store.create_job(data, nxt)
+
+
+@app.patch("/job/api/jobs/{job_id}")
+def update_job(job_id: int, body: dict[str, Any]) -> dict:
+    _validate_cron({**body, "kind": body.get("kind", "cron")})
+    now = datetime.now(timezone.utc)
+    nxt = None
+    if body.get("kind") or body.get("cron") or body.get("interval_s"):
+        current = store.get_job(job_id)
+        if not current:
+            raise HTTPException(status_code=404, detail="job not found")
+        merged = {**current, **body}
+        nxt = _compute_next(merged, now)
+    row = store.update_job(job_id, body, nxt)
+    if not row:
+        raise HTTPException(status_code=404, detail="job not found")
+    return row
+
+
+@app.delete("/job/api/jobs/{job_id}")
+def delete_job(job_id: int) -> dict:
+    if not store.delete_job(job_id):
+        raise HTTPException(status_code=404, detail="job not found")
+    return {"ok": True, "id": job_id}
+
+
+@app.post("/job/api/jobs/{job_id}/run")
+def run_now(job_id: int) -> dict:
+    job = store.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    return runner.execute(job, datetime.now(timezone.utc))
+
+
+@app.get("/job/api/jobs/{job_id}/runs")
+def job_runs(job_id: int, limit: int = Query(default=20, ge=1, le=200)) -> dict:
+    return {"items": store.recent_runs(job_id, limit)}
+
+
+@app.get("/job/api/runs")
+def runs(limit: int = Query(default=50, ge=1, le=500)) -> dict:
+    return {"items": store.all_recent_runs(limit)}
+
+
+@app.post("/job/api/tick")
+def tick_once() -> dict:
+    """手动跑一次调度（测试/排障用）：会正常走选主与抢占。"""
+    return scheduler_tick()

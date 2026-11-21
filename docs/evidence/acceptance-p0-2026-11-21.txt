@@ -1,0 +1,25 @@
+=== ZebraJob P0 验收（2026-11-21，DB=zebra_job，tick=2s，leader TTL=8s）===
+当前实例: job-b | leader: job-b | tick=2s workers=8
+
+--- 任务定义 ---
+  #1 alert-health-ping    kind=interval target=http://127.0.0.1:4127/health                  next=2026-11-21T09:02:19 concurrency=allow
+  #2 bad-target-demo      kind=interval target=http://127.0.0.1:4599/nope                    next=2026-11-21T09:02:22 concurrency=forbid
+  #3 alert-prune-daily    kind=cron     target=alert.prune                                   next=2026-11-22T03:00:00 concurrency=forbid
+
+--- 执行记录（按实例统计，验证只有 leader 在跑）---
+  job-b: 57 次
+  job-a: 13 次
+
+--- 最近 8 次执行 ---
+  bad-target-demo      job-b  running  attempt=2  09:02:16
+  alert-health-ping    job-b  success  attempt=1 200 09:02:16
+  alert-health-ping    job-b  success  attempt=1 200 09:02:12
+  bad-target-demo      job-b  failed   attempt=1  09:02:12
+  alert-health-ping    job-b  success  attempt=1 200 09:02:08
+  bad-target-demo      job-b  failed   attempt=2  09:02:06
+  alert-health-ping    job-b  success  attempt=1 200 09:02:04
+  bad-target-demo      job-b  failed   attempt=1 502 09:02:02
+
+--- 失败闭环：任务失败 → 告警平台 ---
+  告警条数: 1
+  JobFailed: bad-target-demo | P1 | firing | 任务失败：bad-target-demo（2 次尝试）
