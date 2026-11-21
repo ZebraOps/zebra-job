@@ -74,6 +74,30 @@ def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]
     return True, r.status_code, "", out
 
 
+def _eval_condition(cond: dict, timeout: float) -> tuple[bool, dict]:
+    """条件判定：给一个 URL 和期望（状态码/包含文本），返回是否满足。
+
+    为什么用「查一下再决定」而不是表达式引擎：
+    运维场景里 90% 的条件是「某个标记还在不在」「接口是不是还没恢复」，
+    一个 GET + 断言就够了；引入表达式语言只会让它难写、难审、难追溯。
+    """
+    url = cond.get("url") or ""
+    if not url:
+        return False, {"error": "条件缺少 url"}
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True) as c:
+            r = c.get(url, headers=cond.get("headers") or {})
+    except Exception as exc:  # noqa: BLE001
+        return False, {"error": f"{type(exc).__name__}: {exc}"[:200], "url": url}
+    detail = {"url": url, "status_code": r.status_code}
+    expect = cond.get("expect_status")
+    ok = (r.status_code == int(expect)) if expect is not None else (200 <= r.status_code < 300)
+    if ok and cond.get("contains"):
+        ok = str(cond["contains"]) in r.text
+        detail["contains"] = cond["contains"]
+    return ok, detail
+
+
 def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                    prior: list[dict] | None = None) -> dict:
     """顺序执行 steps。遇到 type=approval 的步骤会挂起并返回 pending_approval。
@@ -107,6 +131,22 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
             store.set_run_blocked(run_id, {"steps": results})
             return {"ok": False, "code": None, "error": "", "steps": results,
                     "pending_approval": approval}
+
+        # --- 前置条件：不满足则跳过本步（不是失败） ---
+        cond = step.get("when")
+        if isinstance(cond, dict) and cond:
+            met, cdetail = _eval_condition(cond, float(job["timeout_s"]))
+            if not met:
+                results.append({"index": idx, "step": step.get("name") or f"#{idx}", "status": "skipped",
+                                "condition": cdetail,
+                                "error": "条件不满足，跳过本步"})
+                if str(step.get("on_skip") or "continue") == "stop":
+                    for offset, rest in enumerate(steps[idx:], start=idx + 1):
+                        results.append({"index": offset, "step": rest.get("name") or "?",
+                                        "status": "skipped", "error": "条件未满足，后续未执行"})
+                    return {"ok": False, "code": None, "error": f"第 {idx} 步条件不满足，按 on_skip=stop 中止",
+                            "steps": results, "pending_approval": None}
+                continue
 
         # --- 普通 HTTP 步骤 ---
         if not step.get("target"):

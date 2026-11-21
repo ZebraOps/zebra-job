@@ -1,0 +1,16 @@
+=== 条件步骤（when）验收 2026-11-21 ===
+
+A 条件不满足 + continue：
+   1 1-探活 -> success
+   2 2-仅在服务异常时执行 -> skipped（条件不满足：/health expect 500，实际 200）
+   3 3-收尾 -> success
+   run success（跳过不等于失败）
+
+B 条件满足：
+   1 1-仅当健康时清理 -> success（/health expect 200 命中）
+   run success
+
+C 条件不满足 + on_skip=stop：
+   1 1-门禁 -> skipped
+   2 2-不应执行 -> skipped（条件未满足，后续未执行）
+   run failed | 第 1 步条件不满足，按 on_skip=stop 中止
