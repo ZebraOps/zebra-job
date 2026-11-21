@@ -204,6 +204,16 @@ def run_now(job_id: int) -> dict:
     return runner.execute(job, datetime.now(timezone.utc))
 
 
+@app.post("/job/api/jobs/by-name/{name}/run")
+def run_by_name(name: str, payload: dict[str, Any] | None = None) -> dict:
+    """按任务名启动（供 ZebraAlert 的 playbook 调用），payload 会写进执行记录。"""
+    job = store.get_job_by_name(name)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"job not found: {name}")
+    result = runner.execute(job, datetime.now(timezone.utc))
+    return {**result, "job_name": name, "payload": payload or {}}
+
+
 @app.get("/job/api/jobs/{job_id}/runs")
 def job_runs(job_id: int, limit: int = Query(default=20, ge=1, le=200)) -> dict:
     return {"items": store.recent_runs(job_id, limit)}

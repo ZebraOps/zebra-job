@@ -48,6 +48,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 | POST | `/job/api/jobs/{id}/run` | 立即执行一次（同步返回结果，排障用） |
 | GET | `/job/api/jobs/{id}/runs` | 该任务的执行记录 |
 | GET | `/job/api/runs` | 全局最近执行记录（带任务名） |
+| POST | `/job/api/jobs/by-name/{name}/run` | 按任务名立即执行（ZebraAlert 的 playbook 用这条） |
 | POST | `/job/api/tick` | 手动跑一次调度（会走选主与抢占） |
 
 ### 示例：每 3 秒探一次告警平台健康
