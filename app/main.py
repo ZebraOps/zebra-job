@@ -197,11 +197,12 @@ def delete_job(job_id: int) -> dict:
 
 
 @app.post("/job/api/jobs/{job_id}/run")
-def run_now(job_id: int) -> dict:
+def run_now(job_id: int, payload: dict[str, Any] | None = None) -> dict:
+    """立即执行。payload 作为 {{var}} 变量传给各步骤（与 by-name 一致）。"""
     job = store.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
-    return runner.execute(job, datetime.now(timezone.utc))
+    return runner.execute(job, datetime.now(timezone.utc), params=payload or {})
 
 
 @app.post("/job/api/jobs/by-name/{name}/run")
@@ -256,9 +257,18 @@ def decide(approval_id: int, body: DecideBody,
     ap = store.decide_approval(approval_id, body.approve, actor, body.reason)
     if not ap:
         raise HTTPException(status_code=409, detail="审批不存在或已被处理")
+    if ap.get("duplicate_vote"):
+        raise HTTPException(status_code=409, detail="你已经投过票，需要另一位审批人")
+    need = int(ap.get("min_approvals") or 1)
+    got = len([v for v in (ap.get("votes") or []) if v.get("approve")])
+    # 票还没凑够：保持挂起，什么都不执行
+    if ap["status"] == "pending":
+        return {"ok": True, "approval": {"id": ap["id"], "status": "pending"},
+                "votes": got, "need": need, "resume": None}
     # 通过后继续执行；拒绝则把剩余步骤标 skipped
     result = runner.resume_run(ap)
-    return {"ok": True, "approval": {"id": ap["id"], "status": ap["status"]}, "resume": result}
+    return {"ok": True, "approval": {"id": ap["id"], "status": ap["status"]},
+            "votes": got, "need": need, "resume": result}
 
 
 @app.post("/job/api/tick")

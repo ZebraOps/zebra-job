@@ -238,13 +238,14 @@ def reap_stale_runs(max_age_s: int = 900) -> int:
 
 
 # ---------------------------------------------------------------- 审批
-def create_approval(job_id: int, run_id: int, step_index: int, step_name: str, prompt: str, timeout_min: int) -> dict:
+def create_approval(job_id: int, run_id: int, step_index: int, step_name: str, prompt: str,
+                    timeout_min: int, min_approvals: int = 1) -> dict:
     with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
-            """INSERT INTO job_approvals (job_id, run_id, step_index, step_name, prompt, expires_at)
-               VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval)
+            """INSERT INTO job_approvals (job_id, run_id, step_index, step_name, prompt, expires_at, min_approvals)
+               VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval, %s)
                RETURNING *""",
-            (job_id, run_id, step_index, step_name, prompt, max(1, timeout_min)),
+            (job_id, run_id, step_index, step_name, prompt, max(1, timeout_min), max(1, min(5, min_approvals))),
         )
         return dict(cur.fetchone())
 
@@ -263,17 +264,49 @@ def pending_approvals() -> list[dict]:
 
 
 def decide_approval(approval_id: int, approve: bool, actor: str, reason: str = "") -> dict | None:
-    """幂等：只有 pending 才能被决定，重复点击不会二次放行。"""
+    """记录一票。
+
+    规则：
+    - 只有 pending 能投；已结束的返回 None（重复点击不会二次放行）。
+    - **同一个人不能重复计票**（否则「双人审批」一个人点两次就破了）。
+    - 任何人否决 → 立即 rejected（单否决权）。
+    - 同意票达到 min_approvals → approved；否则保持 pending，等下一票。
+    """
+    actor = actor[:64]
     with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM job_approvals WHERE id=%s FOR UPDATE", (approval_id,))
+        row = cur.fetchone()
+        if not row or row["status"] != "pending":
+            return None
+        votes = list(row.get("votes") or [])
+        if any(v.get("actor") == actor for v in votes):
+            # 不更新状态，只回报「已经投过」
+            out = dict(row)
+            out["duplicate_vote"] = True
+            return out
+        votes.append({"actor": actor, "approve": bool(approve), "reason": reason[:200]})
+        need = int(row.get("min_approvals") or 1)
+        approves = [v for v in votes if v.get("approve")]
+
+        if not approve:
+            status = "rejected"
+        elif len(approves) >= need:
+            status = "approved"
+        else:
+            status = "pending"
+
         cur.execute(
             """UPDATE job_approvals
-               SET status=%s, decided_at=now(), decided_by=%s, reason=%s
-               WHERE id=%s AND status='pending'
+               SET votes=%s::jsonb,
+                   status=%s,
+                   decided_by=CASE WHEN %s = 'pending' THEN '' ELSE %s END,
+                   decided_at=CASE WHEN %s = 'pending' THEN NULL ELSE now() END,
+                   reason=%s
+               WHERE id=%s
                RETURNING *""",
-            ("approved" if approve else "rejected", actor[:64], reason[:500], approval_id),
+            (Json(votes), status, status, actor, status, reason[:500], approval_id),
         )
-        row = cur.fetchone()
-        return dict(row) if row else None
+        return dict(cur.fetchone())
 
 
 def expire_approvals() -> list[dict]:

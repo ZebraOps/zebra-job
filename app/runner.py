@@ -150,10 +150,12 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                 int(job["id"]), run_id, idx, step.get("name") or f"审批 {idx}",
                 _render(step.get("prompt") or "请确认是否继续执行后续步骤", params),
                 int(step.get("timeout_minutes") or 60),
+                int(step.get("min_approvals") or 1),
             )
             results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
                             "status": "blocked", "approval_id": approval["id"],
-                            "prompt": approval["prompt"], "expires_at": str(approval["expires_at"])})
+                            "prompt": approval["prompt"], "expires_at": str(approval["expires_at"]),
+                            "min_approvals": int(approval.get("min_approvals") or 1)})
             store.set_run_blocked(run_id, {"steps": results, "params": params})
             return {"ok": False, "code": None, "error": "", "steps": results,
                     "pending_approval": approval}
@@ -222,6 +224,7 @@ def resume_run(approval: dict) -> dict:
             else:
                 r["status"] = "rejected"
             r["decided_by"] = approval.get("decided_by") or ""
+            r["votes"] = approval.get("votes") or []
             r["decided_at"] = str(approval.get("decided_at") or "")
 
     if approval["status"] != "approved":

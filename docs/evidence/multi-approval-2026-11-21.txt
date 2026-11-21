@@ -1,0 +1,27 @@
+=== 多级/双人审批验收 2026-11-21 ===
+
+编排：runbook-2man-demo
+  步骤1 审批 min_approvals=2，prompt='高危操作：清理 {{entity}} 的临时数据，需两人批准'
+  步骤2 GET /alert/api/alerts/{{alert_id}}
+
+参数渲染（run_now 也支持 payload）：
+  prompt = 高危操作：清理 go-demo-pod-x 的临时数据，需两人批准
+
+场景1 双人同意：
+  A #1 -> 200 pending  votes=1 need=2  resume=null（执行未继续）
+  A #2 -> 409 你已经投过票，需要另一位审批人
+  B #1 -> 200 approved votes=2 need=2  resume=success
+  run 11701 success；步骤2 url=.../alerts/15
+
+场景2 一票同意 + 一票否决：
+  A 同意 -> 200 pending votes=1 need=2
+  B 否决 -> 200 rejected resume=failed
+  run 11710 failed
+    1 1-双人确认 rejected  votes=[zz-a(942), zz-b(943)]
+    2 2-执行     skipped
+
+页面：任务调度页「待审批」表格新增「批准进度」列，显示 1/2 已批准（悬停看已投人）。
+
+踩坑：003_approvals.sql 里的旧视图定义在 AUTOINIT 重放时把新列「删掉」，
+      PG 报 cannot drop columns from view，服务直接起不来。
+      修复：视图只在 004 定义一处，003 里删掉旧定义。

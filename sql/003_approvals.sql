@@ -27,9 +27,6 @@ BEGIN
         CHECK (status IN ('running', 'success', 'failed', 'timeout', 'skipped', 'blocked'));
 END $$;
 
-CREATE OR REPLACE VIEW v_pending_approvals AS
-SELECT a.id, a.job_id, j.name AS job_name, a.run_id, a.step_index, a.step_name,
-       a.prompt, a.requested_at, a.expires_at
-FROM job_approvals a JOIN jobs j ON j.id = a.job_id
-WHERE a.status = 'pending'
-ORDER BY a.requested_at ASC;
+-- 视图定义已移到 004_multiapproval.sql（新增票数列，只保留一处定义，避免重放时列不匹配）。
+-- 这里不要再定义 v_pending_approvals：init_schema 每次启动会按文件名顺序重放所有 sql，
+-- 旧定义会把新列「删掉」，PG 直接报 cannot drop columns from view，服务起不来。
