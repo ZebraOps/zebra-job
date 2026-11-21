@@ -235,6 +235,26 @@ def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]
     return True, r.status_code, "", out
 
 
+def _run_http(job: dict) -> tuple[bool, int | None, str, dict]:
+    """单目标任务的执行（非编排模式）。
+
+    注意：这个函数曾被脚本删代码时误删过，导致所有 HTTP 任务报 NameError，
+    表现是「任务每分钟都在失败但页面不显眼」——删函数后必须跑一次真实调度验证。
+    """
+    url = job["target"]
+    method = (job.get("method") or "POST").upper()
+    headers = job.get("headers") or {}
+    body = job.get("body") or {}
+    with httpx.Client(timeout=float(job["timeout_s"]), follow_redirects=True) as c:
+        if method in ("GET", "DELETE"):
+            r = c.request(method, url, headers=headers)
+        else:
+            r = c.request(method, url, headers={**headers, "Content-Type": "application/json"},
+                          content=json.dumps(body, ensure_ascii=False))
+    ok = 200 <= r.status_code < 300
+    return ok, r.status_code, r.text[:500], {"url": url, "method": method}
+
+
 def _execute_once(job: dict, run_id: int | None = None) -> tuple[bool, int | None, str, dict]:
     if job.get("steps"):
         out = _execute_steps(job, run_id=run_id)
