@@ -235,3 +235,61 @@ def reap_stale_runs(max_age_s: int = 900) -> int:
             (max_age_s, max_age_s),
         )
         return cur.rowcount
+
+
+# ---------------------------------------------------------------- 审批
+def create_approval(job_id: int, run_id: int, step_index: int, step_name: str, prompt: str, timeout_min: int) -> dict:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """INSERT INTO job_approvals (job_id, run_id, step_index, step_name, prompt, expires_at)
+               VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval)
+               RETURNING *""",
+            (job_id, run_id, step_index, step_name, prompt, max(1, timeout_min)),
+        )
+        return dict(cur.fetchone())
+
+
+def get_approval(approval_id: int) -> dict | None:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM job_approvals WHERE id=%s", (approval_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def pending_approvals() -> list[dict]:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM v_pending_approvals")
+        return [dict(r) for r in cur.fetchall()]
+
+
+def decide_approval(approval_id: int, approve: bool, actor: str, reason: str = "") -> dict | None:
+    """幂等：只有 pending 才能被决定，重复点击不会二次放行。"""
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """UPDATE job_approvals
+               SET status=%s, decided_at=now(), decided_by=%s, reason=%s
+               WHERE id=%s AND status='pending'
+               RETURNING *""",
+            ("approved" if approve else "rejected", actor[:64], reason[:500], approval_id),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def expire_approvals() -> list[dict]:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """UPDATE job_approvals
+               SET status='expired', decided_at=now(), decided_by='system', reason='超时未审批'
+               WHERE status='pending' AND expires_at < now()
+               RETURNING *"""
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def set_run_blocked(run_id: int, detail: dict) -> None:
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE job_runs SET status='blocked', detail=%s::jsonb WHERE id=%s AND status='running'",
+            (Json(detail), run_id),
+        )

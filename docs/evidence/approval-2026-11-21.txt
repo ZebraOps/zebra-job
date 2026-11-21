@@ -1,0 +1,5 @@
+=== 人工审批节点验收（2026-11-21）===
+
+场景1 批准：run blocked(approval=1) → approve by daming → run success（3 步全 success）
+场景2 拒绝：run blocked(approval=2) → reject「业务高峰，先不清理」 → run failed，step3 skipped
+场景3 超时：run blocked(approval=4) → 审批置为过期 → tick 收割 → run failed「审批超时未处理，流程已中止」，step2 skipped

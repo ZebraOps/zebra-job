@@ -46,6 +46,13 @@ def scheduler_tick() -> dict:
 
     # 先清理僵尸执行记录（kill -9 留下的 running），否则 forbid 策略会把任务永久卡死
     reaped = store.reap_stale_runs(max(120, settings.tick_seconds * 10))
+    # 审批超时：到点没人批 → 记为过期，并把对应执行置失败（不能无限挂起占着流程）
+    expired = 0
+    for ap in store.expire_approvals():
+        owner = store.get_job(int(ap["job_id"]))
+        if owner:
+            runner.resume_run({**ap, "status": "expired"})
+        expired += 1
 
     now = datetime.now(timezone.utc)
     dispatched, skipped, misfired = [], [], []
@@ -69,7 +76,8 @@ def scheduler_tick() -> dict:
         _pool.submit(runner.execute, job, scheduled)
         dispatched.append(job["name"])
 
-    return {"leader": True, "dispatched": dispatched, "misfired": misfired, "reaped": reaped}
+    return {"leader": True, "dispatched": dispatched, "misfired": misfired,
+            "reaped": reaped, "approvals_expired": expired}
 
 
 def _loop() -> None:
@@ -204,6 +212,32 @@ def job_runs(job_id: int, limit: int = Query(default=20, ge=1, le=200)) -> dict:
 @app.get("/job/api/runs")
 def runs(limit: int = Query(default=50, ge=1, le=500)) -> dict:
     return {"items": store.all_recent_runs(limit)}
+
+
+# ---------------- 人工审批节点 ----------------
+@app.get("/job/api/approvals")
+def list_approvals(status: str = Query(default="pending")) -> dict:
+    if status == "pending":
+        return {"items": store.pending_approvals()}
+    with db.conn() as c, c.cursor(cursor_factory=__import__("psycopg2").extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM job_approvals WHERE status=%s ORDER BY requested_at DESC LIMIT 100", (status,))
+        return {"items": [dict(r) for r in cur.fetchall()]}
+
+
+class DecideBody(BaseModel):
+    approve: bool
+    actor: str = Field(default="ops", max_length=64)
+    reason: str = ""
+
+
+@app.post("/job/api/approvals/{approval_id}/decide")
+def decide(approval_id: int, body: DecideBody) -> dict:
+    ap = store.decide_approval(approval_id, body.approve, body.actor, body.reason)
+    if not ap:
+        raise HTTPException(status_code=409, detail="审批不存在或已被处理")
+    # 通过后继续执行；拒绝则把剩余步骤标 skipped
+    result = runner.resume_run(ap)
+    return {"ok": True, "approval": {"id": ap["id"], "status": ap["status"]}, "resume": result}
 
 
 @app.post("/job/api/tick")

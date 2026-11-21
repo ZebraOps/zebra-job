@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timezone
 
 import httpx
+import psycopg2.extras
 
 from . import store
 from .config import settings
@@ -73,18 +74,46 @@ def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]
     return True, r.status_code, "", out
 
 
-def _execute_steps(job: dict) -> tuple[bool, int | None, str, dict]:
-    """顺序执行 steps；任何一步失败立刻中止（默认 fail-fast），后续步骤记为 skipped。
+def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
+                   prior: list[dict] | None = None) -> dict:
+    """顺序执行 steps。遇到 type=approval 的步骤会挂起并返回 pending_approval。
 
-    为什么默认中止：编排里「前一步失败了还继续往下走」是自动化事故的头号来源
-    （比如扩容失败后继续摘流量）。要继续必须显式写 on_failure=continue。
+    返回 dict：
+      ok / code / error / steps / pending_approval(run 挂起时非空)
     """
     steps = job.get("steps") or []
-    results: list[dict] = []
+    results: list[dict] = list(prior or [])
+
     for idx, step in enumerate(steps, start=1):
+        if idx <= start_index:
+            continue
+        kind = str(step.get("type") or "http")
+
+        # --- 人工审批节点：挂起，等人决定 ---
+        if kind == "approval":
+            if run_id is None:
+                results.append({"index": idx, "step": step.get("name") or f"#{idx}",
+                                "status": "failed", "error": "审批节点必须在有执行记录时使用"})
+                return {"ok": False, "code": None, "error": "审批节点缺少 run_id", "steps": results,
+                        "pending_approval": None}
+            approval = store.create_approval(
+                int(job["id"]), run_id, idx, step.get("name") or f"审批 {idx}",
+                step.get("prompt") or "请确认是否继续执行后续步骤",
+                int(step.get("timeout_minutes") or 60),
+            )
+            results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
+                            "status": "blocked", "approval_id": approval["id"],
+                            "prompt": approval["prompt"], "expires_at": str(approval["expires_at"])})
+            store.set_run_blocked(run_id, {"steps": results})
+            return {"ok": False, "code": None, "error": "", "steps": results,
+                    "pending_approval": approval}
+
+        # --- 普通 HTTP 步骤 ---
         if not step.get("target"):
-            results.append({"step": step.get("name") or f"#{idx}", "status": "skipped", "error": "缺少 target"})
-            return False, None, f"第 {idx} 步缺少 target", {"steps": results}
+            results.append({"index": idx, "step": step.get("name") or f"#{idx}", "status": "skipped",
+                            "error": "缺少 target"})
+            return {"ok": False, "code": None, "error": f"第 {idx} 步缺少 target", "steps": results,
+                    "pending_approval": None}
         try:
             ok, code, err, detail = _step_http(step, float(job["timeout_s"]))
         except Exception as exc:  # noqa: BLE001
@@ -96,29 +125,124 @@ def _execute_steps(job: dict) -> tuple[bool, int | None, str, dict]:
             for offset, rest in enumerate(steps[idx:], start=idx + 1):
                 results.append({"index": offset, "step": rest.get("name") or "?", "status": "skipped",
                                 "error": "前序步骤失败，未执行"})
-            return False, code, f"第 {idx} 步失败：{err}", {"steps": results}
-    return True, 200, "", {"steps": results}
+            return {"ok": False, "code": code, "error": f"第 {idx} 步失败：{err}", "steps": results,
+                    "pending_approval": None}
+
+    return {"ok": True, "code": 200, "error": "", "steps": results, "pending_approval": None}
 
 
-# ---------------------------------------------------------------- 执行
-def _run_http(job: dict) -> tuple[bool, int | None, str, dict]:
-    url = job["target"]
-    method = (job.get("method") or "POST").upper()
-    headers = job.get("headers") or {}
-    body = job.get("body") or {}
+def resume_run(approval: dict) -> dict:
+    """审批通过后从下一步继续执行；拒绝则把剩余步骤标 skipped。"""
+    job = store.get_job(int(approval["job_id"]))
+    if not job:
+        return {"ok": False, "error": "job 已删除"}
+
+    with store.conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM job_runs WHERE id=%s", (approval["run_id"],))
+        run = cur.fetchone()
+    if not run:
+        return {"ok": False, "error": "run 记录不存在"}
+
+    results = list((run["detail"] or {}).get("steps") or [])
+    # 把挂起的那一步改写成已决定
+    for r in results:
+        if r.get("index") == approval["step_index"] and r.get("status") == "blocked":
+            if approval["status"] == "approved":
+                r["status"] = "success"
+            elif approval["status"] == "expired":
+                r["status"] = "expired"
+            else:
+                r["status"] = "rejected"
+            r["decided_by"] = approval.get("decided_by") or ""
+            r["decided_at"] = str(approval.get("decided_at") or "")
+
+    if approval["status"] != "approved":
+        steps = job.get("steps") or []
+        for offset, rest in enumerate(steps[approval["step_index"]:], start=approval["step_index"] + 1):
+            results.append({"index": offset, "step": rest.get("name") or "?",
+                            "status": "skipped", "error": "审批被拒绝，未执行"})
+        if approval.get("status") == "expired":
+            err = "审批超时未处理，流程已中止"
+        else:
+            err = "审批被拒绝：" + (approval.get("reason") or "")
+        store.finish_run(run["id"], "failed", None, "", err, {"steps": results})
+        store.set_last_status(int(job["id"]), "failed")
+        if job.get("notify_alert"):
+            _notify_alert(job, "firing", f"任务中止（审批）：{job['name']}", err)
+        return {"ok": False, "run_id": run["id"], "status": "failed"}
+
+    outcome = _execute_steps(job, run_id=run["id"], start_index=int(approval["step_index"]), prior=results)
+    if outcome["pending_approval"]:
+        return {"ok": False, "run_id": run["id"], "status": "blocked"}
+
+    status = "success" if outcome["ok"] else "failed"
+    store.finish_run(run["id"], status, outcome["code"], "", outcome["error"], {"steps": outcome["steps"]})
+    store.set_last_status(int(job["id"]), status)
+    if not outcome["ok"] and job.get("notify_alert"):
+        _notify_alert(job, "firing", f"任务失败（审批后）：{job['name']}", outcome["error"])
+    return {"ok": outcome["ok"], "run_id": run["id"], "status": status}
+
+
+def _internal_noop(job: dict) -> tuple[bool, int | None, str, dict]:
+    return True, None, "noop ok", {}
+
+
+def _internal_alert_prune(job: dict) -> tuple[bool, int | None, str, dict]:
+    """调 ZebraAlert 的维护接口，清理过期数据（P0 的 TTL 落地点）。"""
+    days = int((job.get("body") or {}).get("days", 30))
+    base = str((job.get("body") or {}).get("alert_url") or settings.alert_ingest_url).rstrip("/")
     with httpx.Client(timeout=float(job["timeout_s"])) as c:
+        r = c.post(f"{base}/alert/api/maintenance/prune", params={"days": days})
+    ok = r.status_code == 200
+    return ok, r.status_code, r.text[:500], {"days": days}
+
+
+INTERNAL_TASKS = {
+    "noop": _internal_noop,
+    "alert.prune": _internal_alert_prune,
+}
+
+
+# ---------------------------------------------------------------- 编排：顺序步骤
+def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]:
+    """单步执行：先打 target，再（可选）打 verify 确认效果。"""
+    url = step.get("target") or ""
+    method = str(step.get("method") or "GET").upper()
+    headers = step.get("headers") or {}
+    body = step.get("body") or {}
+    out = {"step": step.get("name") or url, "url": url, "method": method}
+    with httpx.Client(timeout=timeout, follow_redirects=True) as c:
         if method in ("GET", "DELETE"):
             r = c.request(method, url, headers=headers)
         else:
             r = c.request(method, url, headers={**headers, "Content-Type": "application/json"},
                           content=json.dumps(body, ensure_ascii=False))
-    ok = 200 <= r.status_code < 300
-    return ok, r.status_code, r.text[:500], {"url": url, "method": method}
+    out["status_code"] = r.status_code
+    expect = step.get("expect_status")
+    ok = (r.status_code == int(expect)) if expect is not None else (200 <= r.status_code < 300)
+    if not ok:
+        return False, r.status_code, f"HTTP {r.status_code}", out
+
+    verify = step.get("verify") or {}
+    if verify.get("url"):
+        with httpx.Client(timeout=timeout, follow_redirects=True) as c:
+            vr = c.get(verify["url"], headers=verify.get("headers") or {})
+        out["verify_status"] = vr.status_code
+        vexpect = verify.get("expect_status", 200)
+        vok = vr.status_code == int(vexpect) and (not verify.get("contains") or str(verify["contains"]) in vr.text)
+        if not vok:
+            return False, vr.status_code, f"验证失败 HTTP {vr.status_code}", out
+    return True, r.status_code, "", out
 
 
-def _execute_once(job: dict) -> tuple[bool, int | None, str, dict]:
+def _execute_once(job: dict, run_id: int | None = None) -> tuple[bool, int | None, str, dict]:
     if job.get("steps"):
-        return _execute_steps(job)
+        out = _execute_steps(job, run_id=run_id)
+        if out["pending_approval"]:
+            # 挂起不是失败，也不是成功：由调用方直接返回，不写结束状态
+            return (None, None, "__paused__", {"steps": out["steps"],
+                                               "approval_id": out["pending_approval"]["id"]})  # type: ignore[return-value]
+        return out["ok"], out["code"], out["error"], {"steps": out["steps"]}
     if job["target_type"] == "internal":
         fn = INTERNAL_TASKS.get(job["target"])
         if not fn:
@@ -177,7 +301,10 @@ def execute(job: dict, scheduled_at: datetime | None = None) -> dict:
         run_id = store.start_run(job_id, scheduled_at, attempt)
         started = time.time()
         try:
-            ok, code, output, detail = _execute_once(job)
+            ok, code, output, detail = _execute_once(job, run_id=run_id)  # type: ignore[arg-type]
+            if output == "__paused__":
+                store.set_last_status(job_id, "blocked")
+                return {"job": job["name"], "status": "blocked", "approval_id": detail.get("approval_id")}
             last_code, last_output, last_detail = code, output, detail
             if ok:
                 store.finish_run(run_id, "success", code, output, "", detail)
