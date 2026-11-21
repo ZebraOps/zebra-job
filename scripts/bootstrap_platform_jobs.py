@@ -38,6 +38,11 @@ JOBS = [
         "severity": "P2", "notify_alert": True, "concurrency": "forbid",
     },
     {
+        "name": "alert.digest-daily", "kind": "cron", "cron": "0 9 * * *",
+        "target_type": "http", "target": f"{ALERT}/alert/api/digest/send?hours=24", "method": "POST",
+        "timeout_s": 20, "severity": "P2", "notify_alert": True, "concurrency": "forbid",
+    },
+    {
         "name": "alert.health.ping", "kind": "interval", "interval_s": 60,
         "target_type": "http", "target": f"{ALERT}/health", "method": "GET",
         "timeout_s": 5, "severity": "P1", "notify_alert": True, "concurrency": "allow",
