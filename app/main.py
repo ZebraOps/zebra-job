@@ -210,7 +210,8 @@ def run_by_name(name: str, payload: dict[str, Any] | None = None) -> dict:
     job = store.get_job_by_name(name)
     if not job:
         raise HTTPException(status_code=404, detail=f"job not found: {name}")
-    result = runner.execute(job, datetime.now(timezone.utc))
+    # payload 会作为 {{var}} 变量注入步骤（target/body/headers/prompt）
+    result = runner.execute(job, datetime.now(timezone.utc), params=payload or {})
     return {**result, "job_name": name, "payload": payload or {}}
 
 

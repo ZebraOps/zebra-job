@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -19,6 +20,21 @@ from . import store
 from .config import settings
 
 log = logging.getLogger("zebrajob.runner")
+
+# 步骤里可以用 {{alert_id}} / {{entity_id}} / {{service}} 这类占位符，
+# 由触发方（playbook）传进来的 payload 填充。
+_VAR = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+
+
+def _render(value, params: dict):
+    """把 {{var}} 替换成实际值；缺失的变量替换为空串（宁可 URL 变错也别抛异常中断编排）。"""
+    if isinstance(value, str):
+        return _VAR.sub(lambda m: str(params.get(m.group(1), "")), value)
+    if isinstance(value, dict):
+        return {k: _render(v, params) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_render(v, params) for v in value]
+    return value
 
 
 # ---------------------------------------------------------------- 内建任务
@@ -43,12 +59,13 @@ INTERNAL_TASKS = {
 
 
 # ---------------------------------------------------------------- 编排：顺序步骤
-def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]:
+def _step_http(step: dict, timeout: float, params: dict | None = None) -> tuple[bool, int | None, str, dict]:
     """单步执行：先打 target，再（可选）打 verify 确认效果。"""
-    url = step.get("target") or ""
+    params = params or {}
+    url = _render(step.get("target") or "", params)
     method = str(step.get("method") or "GET").upper()
-    headers = step.get("headers") or {}
-    body = step.get("body") or {}
+    headers = _render(step.get("headers") or {}, params)
+    body = _render(step.get("body") or {}, params)
     out = {"step": step.get("name") or url, "url": url, "method": method}
     with httpx.Client(timeout=timeout, follow_redirects=True) as c:
         if method in ("GET", "DELETE"):
@@ -106,6 +123,7 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
       ok / code / error / steps / pending_approval(run 挂起时非空)
     """
     steps = job.get("steps") or []
+    params = job.get("_params") or {}
     results: list[dict] = list(prior or [])
 
     for idx, step in enumerate(steps, start=1):
@@ -122,13 +140,13 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                         "pending_approval": None}
             approval = store.create_approval(
                 int(job["id"]), run_id, idx, step.get("name") or f"审批 {idx}",
-                step.get("prompt") or "请确认是否继续执行后续步骤",
+                _render(step.get("prompt") or "请确认是否继续执行后续步骤", params),
                 int(step.get("timeout_minutes") or 60),
             )
             results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
                             "status": "blocked", "approval_id": approval["id"],
                             "prompt": approval["prompt"], "expires_at": str(approval["expires_at"])})
-            store.set_run_blocked(run_id, {"steps": results})
+            store.set_run_blocked(run_id, {"steps": results, "params": params})
             return {"ok": False, "code": None, "error": "", "steps": results,
                     "pending_approval": approval}
 
@@ -155,7 +173,7 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
             return {"ok": False, "code": None, "error": f"第 {idx} 步缺少 target", "steps": results,
                     "pending_approval": None}
         try:
-            ok, code, err, detail = _step_http(step, float(job["timeout_s"]))
+            ok, code, err, detail = _step_http(step, float(job["timeout_s"]), params)
         except Exception as exc:  # noqa: BLE001
             ok, code, err, detail = False, None, f"{type(exc).__name__}: {exc}"[:300], {"step": step.get("name")}
         results.append({**detail, "index": idx, "status": "success" if ok else "failed", "error": err})
@@ -184,6 +202,8 @@ def resume_run(approval: dict) -> dict:
         return {"ok": False, "error": "run 记录不存在"}
 
     results = list((run["detail"] or {}).get("steps") or [])
+    # 审批挂起期间参数必须跟着 run 记录走（存在 detail.params），否则恢复后 {{var}} 全变空串
+    job = {**job, "_params": (run["detail"] or {}).get("params") or {}}
     # 把挂起的那一步改写成已决定
     for r in results:
         if r.get("index") == approval["step_index"] and r.get("status") == "blocked":
@@ -244,12 +264,13 @@ INTERNAL_TASKS = {
 
 
 # ---------------------------------------------------------------- 编排：顺序步骤
-def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]:
+def _step_http(step: dict, timeout: float, params: dict | None = None) -> tuple[bool, int | None, str, dict]:
     """单步执行：先打 target，再（可选）打 verify 确认效果。"""
-    url = step.get("target") or ""
+    params = params or {}
+    url = _render(step.get("target") or "", params)
     method = str(step.get("method") or "GET").upper()
-    headers = step.get("headers") or {}
-    body = step.get("body") or {}
+    headers = _render(step.get("headers") or {}, params)
+    body = _render(step.get("body") or {}, params)
     out = {"step": step.get("name") or url, "url": url, "method": method}
     with httpx.Client(timeout=timeout, follow_redirects=True) as c:
         if method in ("GET", "DELETE"):
@@ -275,16 +296,17 @@ def _step_http(step: dict, timeout: float) -> tuple[bool, int | None, str, dict]
     return True, r.status_code, "", out
 
 
-def _run_http(job: dict) -> tuple[bool, int | None, str, dict]:
+def _run_http(job: dict, params: dict | None = None) -> tuple[bool, int | None, str, dict]:
     """单目标任务的执行（非编排模式）。
 
     注意：这个函数曾被脚本删代码时误删过，导致所有 HTTP 任务报 NameError，
     表现是「任务每分钟都在失败但页面不显眼」——删函数后必须跑一次真实调度验证。
     """
-    url = job["target"]
+    params = params or {}
+    url = _render(job["target"], params)
     method = (job.get("method") or "POST").upper()
-    headers = job.get("headers") or {}
-    body = job.get("body") or {}
+    headers = _render(job.get("headers") or {}, params)
+    body = _render(job.get("body") or {}, params)
     with httpx.Client(timeout=float(job["timeout_s"]), follow_redirects=True) as c:
         if method in ("GET", "DELETE"):
             r = c.request(method, url, headers=headers)
@@ -338,8 +360,9 @@ def _notify_alert(job: dict, kind: str, summary: str, detail: str = "") -> None:
         log.warning("送告警失败（忽略）: %s", exc)
 
 
-def execute(job: dict, scheduled_at: datetime | None = None) -> dict:
-    """执行一个作业（同步）。调度线程把它扔进线程池，避免长任务卡住 tick。"""
+def execute(job: dict, scheduled_at: datetime | None = None, params: dict | None = None) -> dict:
+    """执行一个作业（同步）。params 是触发方传进来的变量（playbook 会带告警上下文）。"""
+    job = {**job, "_params": params or {}}
     job_id = int(job["id"])
 
     # --- 并发策略 ---

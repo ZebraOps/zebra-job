@@ -190,6 +190,30 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
 | 条件不满足 + `on_skip=continue` | `skipped`（原因：条件不满足） | 继续 | `success` |
 | 条件不满足 + `on_skip=stop` | `skipped` | 后续全部 `skipped` | `failed` |
 
+## 六点九九五、参数化编排（{{var}}）
+
+步骤里的 `target` / `body` / `headers` / 审批 `prompt` 都支持 `{{var}}` 占位符，
+由触发方通过 `POST /job/api/jobs/by-name/{name}/run` 的 body 注入。
+
+```bash
+curl -X POST localhost:4128/job/api/jobs/by-name/runbook-param-demo/run \
+  -H 'Content-Type: application/json' \
+  -d '{"alert_id": 15, "entity_id": "go-demo", "severity": "P0"}'
+```
+
+```json
+{"name": "1-读这条告警", "target": "http://127.0.0.1:4127/alert/api/alerts/{{alert_id}}", "method": "GET"}
+```
+
+| 约束 | 说明 |
+|---|---|
+| 缺失变量 → 空串 | 宁可 URL 变错（可观察的失败），也不要抛异常中断编排 |
+| 参数随 run 记录持久化 | 审批挂起再恢复后 `{{var}}` 仍然有效（存在 `job_runs.detail.params`，踩过一次：恢复后全变空串） |
+| 变量只做字符串替换 | 不做表达式求值，避免配置里出现可执行逻辑 |
+
+ZebraAlert 的 playbook 会自动带上：`alert_id` / `alert_name` / `severity` / `service` /
+`entity` / `entity_kind` / `entity_id` / `environment` / `signal_kind` / `summary`。
+
 ## 七、已知限制（诚实清单）
 
 1. **无 UI**：只能通过 API 管理任务，后台页面在 P1。

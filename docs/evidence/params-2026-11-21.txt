@@ -1,0 +1,16 @@
+=== 参数化编排验收 2026-11-21 ===
+
+触发：POST /job/api/jobs/by-name/runbook-param-demo/run
+      body = {alert_id:15, entity:'service:go-demo', severity:'P0'}
+
+第 2 步审批 prompt 渲染结果：
+  即将处置实体 service:go-demo（告警 #15，P0），是否继续？
+
+三步执行：
+  1 1-读这条告警 -> success  url=http://127.0.0.1:4127/alert/api/alerts/15
+  2 2-确认实体   -> success（审批通过后继续）
+  3 3-反馈状态   -> success  url=http://127.0.0.1:4127/alert/api/alerts/15/ack
+  run success
+
+踩坑：首个版本审批恢复后参数丢失，第 3 步 URL 变成 /alerts//ack（404）。
+修复：挂起时把 params 写进 job_runs.detail.params，resume_run 读回并注入。
