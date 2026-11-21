@@ -265,6 +265,43 @@ role=4(高危)  POST /job/api/approvals/12/decide    -> 200
 **为什么同一个人不能投两次**：不然「双人审批」只要一个人点两次就破了——这类
 规则写在文档里没用，必须写在数据库约束/接口逻辑里。
 
+## 六点九九九、审批人数由风险定档（声明只能加严）
+
+填表的人自己决定「几个人批」，等于把安全等级交给随手一选——总有一天有人把
+「删除生产数据」填成 1 人，而那一刻不会有任何报警。所以人数由操作本身算：
+
+| 因素 | 分值 |
+|---|---|
+| GET / HEAD | 0 |
+| POST | +1 |
+| PUT / PATCH | +2 |
+| DELETE | +3 |
+| 目标是生产（prod/prd/生产） | +1 |
+| 批量/全量语义（batch/bulk/all/批量/全量） | +1 |
+| 内建动作（改平台自身数据） | +2 |
+
+`score ≤1 → 1 人，=2 → 2 人，≥3 → 3 人`；`risk: high|medium|low` 可显式覆盖。
+**最终人数 = max(声明值, 风险要求)** —— 声明只能加严，不能放宽。
+
+```
+只读 GET        score=0 required=1  ['只读操作']
+POST + 批量     score=2 required=2  ['POST 请求 +1', '批量/全量语义']
+生产 DELETE     score=4 required=3  ['DELETE 请求 +3', '目标是生产环境']
+内建清理        score=2 required=2  ['内建动作，改的是平台自身数据']
+```
+
+实测（声明 1 人、受保护步骤是 prod DELETE）：
+
+```
+step1 min_approvals_declared=1 → min_approvals=3  risk_raised=true  risk.level=high
+zz-a 1 票 → pending 1/3
+zz-b 1 票 → pending 2/3
+zz-c 1 票 → approved 3/3 → 后续步骤执行 → run success (DELETE 405 命中 expect_status)
+```
+
+页面：`POST /job/api/risk/preview` 供表单实时提示（`评分 4 · DELETE 请求 +3、目标是生产环境`），
+让人在保存前就看到「这条编排至少 3 人批」。
+
 ## 七、已知限制（诚实清单）
 
 1. **无 UI**：只能通过 API 管理任务，后台页面在 P1。

@@ -1,0 +1,26 @@
+=== 风险定档（审批人数自动决定）验收 2026-11-21 ===
+
+1) 评分规则实测（POST /job/api/risk/preview）
+   只读 GET      score=0 level=low    required=1  ['只读操作']
+   生产 DELETE   score=4 level=high   required=3  ['DELETE 请求 +3', '目标是生产环境']
+   POST + 批量   score=2 level=medium required=2  ['POST 请求 +1', '批量/全量语义']
+   内建清理      score=2 level=medium required=2  ['内建动作，改的是平台自身数据']
+
+2) 声明 1 人被上调（job 26 runbook-riskfloor-demo，受保护步骤＝prod DELETE）
+   step1: min_approvals_declared=1 -> min_approvals=3, risk_raised=true, risk.level=high
+   zz-a -> pending votes=1 need=3
+   zz-b -> pending votes=2 need=3
+   zz-c -> approved votes=3 need=3 -> resume ok
+   run 11796 success；步骤2 DELETE 405 命中 expect_status=405
+
+3) 页面表单实时提示：
+   [风险高] 审批步骤至少需要 3 人批准（声明值只能加严，不能放宽）
+   评分 4 · DELETE 请求 +3、目标是生产环境
+
+4) 单测 13/13（新增 tests/test_risk.py 7 条：只读/生产删除/批量/内建/审批步骤不计分/只能加严/显式覆盖）
+
+附带修掉：PATCH /job/api/jobs/{id} 对 interval 任务报「cron 非法」（改任务改不动）——
+          校验改为针对合并后的完整任务。
+
+踩坑记录：临时 dev 端口 4132 不在网关 CORS 白名单，所有 POST 403（GET 正常），
+          一度误判成接口权限问题；用 4120 复测即通过。

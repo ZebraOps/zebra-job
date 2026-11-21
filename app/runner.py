@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 import httpx
 import psycopg2.extras
 
-from . import store
+from . import risk, store
 from .config import settings
 
 log = logging.getLogger("zebrajob.runner")
@@ -146,16 +146,25 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                                 "status": "failed", "error": "审批节点必须在有执行记录时使用"})
                 return {"ok": False, "code": None, "error": "审批节点缺少 run_id", "steps": results,
                         "pending_approval": None}
+            # 风险定档：这个审批「挡住的是后面那些步骤」，按它们的方法/目标算最少人数。
+            # 声明值只能加严不能放宽——把高危操作填成「1 人」不会生效。
+            guarded = steps[idx:]
+            ra = risk.assess([x for x in guarded if str(x.get("type") or "http") != "approval"])
+            declared = int(step.get("min_approvals") or 1)
+            need, raised = risk.effective_approvals(declared, ra["required"])
             approval = store.create_approval(
                 int(job["id"]), run_id, idx, step.get("name") or f"审批 {idx}",
                 _render(step.get("prompt") or "请确认是否继续执行后续步骤", params),
                 int(step.get("timeout_minutes") or 60),
-                int(step.get("min_approvals") or 1),
+                need,
             )
             results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
                             "status": "blocked", "approval_id": approval["id"],
                             "prompt": approval["prompt"], "expires_at": str(approval["expires_at"]),
-                            "min_approvals": int(approval.get("min_approvals") or 1)})
+                            "min_approvals": int(approval.get("min_approvals") or 1),
+                            "min_approvals_declared": declared,
+                            "risk": ra,
+                            "risk_raised": raised})
             store.set_run_blocked(run_id, {"steps": results, "params": params})
             return {"ok": False, "code": None, "error": "", "steps": results,
                     "pending_approval": approval}

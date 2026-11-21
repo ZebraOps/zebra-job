@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import cron as cron_mod
-from . import db, runner, store
+from . import db, risk, runner, store
 from .config import settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -174,15 +174,18 @@ def create_job(body: JobBody) -> dict:
 
 @app.patch("/job/api/jobs/{job_id}")
 def update_job(job_id: int, body: dict[str, Any]) -> dict:
-    _validate_cron({**body, "kind": body.get("kind", "cron")})
+    """局部更新。
+
+    校验必须针对**合并后的完整任务**：只改 steps 的请求里没有 kind，
+    以前默认成 "cron" 去校验空 cron，导致「interval 任务改不动」（报 cron 非法）。
+    """
+    current = store.get_job(job_id)
+    if not current:
+        raise HTTPException(status_code=404, detail="job not found")
+    merged = {**current, **body}
+    _validate_cron(merged)
     now = datetime.now(timezone.utc)
-    nxt = None
-    if body.get("kind") or body.get("cron") or body.get("interval_s"):
-        current = store.get_job(job_id)
-        if not current:
-            raise HTTPException(status_code=404, detail="job not found")
-        merged = {**current, **body}
-        nxt = _compute_next(merged, now)
+    nxt = _compute_next(merged, now) if any(k in body for k in ("kind", "cron", "interval_s", "timezone", "enabled")) else None
     row = store.update_job(job_id, body, nxt)
     if not row:
         raise HTTPException(status_code=404, detail="job not found")
@@ -227,6 +230,16 @@ def runs(limit: int = Query(default=50, ge=1, le=500)) -> dict:
 
 
 # ---------------- 人工审批节点 ----------------
+@app.post("/job/api/risk/preview")
+def risk_preview(body: dict) -> dict:
+    """按步骤评估风险，告诉前端「这条编排的审批最少要几个人」。
+
+    表单里实时调用：让人当场看到「你写的 DELETE 会要求 2 人」，而不是事后被拒。
+    """
+    steps = body.get("steps") or []
+    return risk.assess(steps)
+
+
 @app.get("/job/api/approvals")
 def list_approvals(status: str = Query(default="pending")) -> dict:
     if status == "pending":
