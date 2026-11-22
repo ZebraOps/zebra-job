@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import threading
+
+import httpx
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -40,19 +42,57 @@ def _compute_next(job: dict, now: datetime) -> datetime | None:
     return None  # once
 
 
+def _notify_approval_escalated(ap: dict, job: dict) -> None:
+    """审批超时升级：不改流程状态，只确保「有人知道」。
+
+    走告警通道而不是只写日志：日志没人盯，值班看的是告警中心。
+    """
+    if not settings.alert_ingest_url:
+        return
+    payload = {
+        "name": f"ApprovalOverdue: {job.get('name') or ap.get('job_id')}",
+        "severity": "P1",
+        "service": "zebrajob",
+        "environment": "",
+        "signal_kind": "manual",
+        "entity_kind": "job",
+        "entity_id": str(job.get("name") or ap.get("job_id")),
+        "summary": f"审批超时未处理：{ap.get('step_name')}（{ap.get('prompt') or ''}）",
+        "description": f"approval #{ap['id']} 已进入宽限期，至 {ap.get('grace_until')} 前仍可批准；"
+                       f"宽限结束将自动中止执行。",
+        "status": "firing",
+    }
+    headers = {}
+    if settings.alert_token:
+        headers["X-Alert-Token"] = settings.alert_token
+    try:
+        with httpx.Client(timeout=8) as c:
+            r = c.post(f"{settings.alert_ingest_url}/alert/api/ingest/generic", json=payload, headers=headers)
+        log.info("审批升级提醒已送告警平台: %s -> %s", ap["id"], r.status_code)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("送审批升级提醒失败（忽略）: %s", exc)
+
+
 def scheduler_tick() -> dict:
     if not store.try_become_leader():
         return {"leader": False}
 
     # 先清理僵尸执行记录（kill -9 留下的 running），否则 forbid 策略会把任务永久卡死
     reaped = store.reap_stale_runs(max(120, settings.tick_seconds * 10))
-    # 审批超时：到点没人批 → 记为过期，并把对应执行置失败（不能无限挂起占着流程）
-    expired = 0
-    for ap in store.expire_approvals():
-        owner = store.get_job(int(ap["job_id"]))
-        if owner:
+    # 审批超时两阶段：先升级提醒（还能批），宽限过了才判过期并中止
+    phase = store.expire_approvals()
+    escalated = phase["escalated"]
+    expired_rows = phase["expired"]
+    for ap in escalated:
+        if str(ap.get("on_timeout") or "escalate") == "abort":
+            continue
+        job = store.get_job(int(ap["job_id"])) or {}
+        log.warning("审批超时升级: approval=%s job=%s step=%s", ap["id"], job.get("name"), ap.get("step_name"))
+        _notify_approval_escalated(ap, job)
+    for ap in expired_rows:
+        job = store.get_job(int(ap["job_id"]))
+        if job:
             runner.resume_run({**ap, "status": "expired"})
-        expired += 1
 
     now = datetime.now(timezone.utc)
     dispatched, skipped, misfired = [], [], []
@@ -77,7 +117,8 @@ def scheduler_tick() -> dict:
         dispatched.append(job["name"])
 
     return {"leader": True, "dispatched": dispatched, "misfired": misfired,
-            "reaped": reaped, "approvals_expired": expired}
+            "reaped": reaped, "approvals_escalated": len(escalated),
+            "approvals_expired": len(expired_rows)}
 
 
 def _loop() -> None:
@@ -281,7 +322,8 @@ def decide(approval_id: int, body: DecideBody,
     # 通过后继续执行；拒绝则把剩余步骤标 skipped
     result = runner.resume_run(ap)
     return {"ok": True, "approval": {"id": ap["id"], "status": ap["status"]},
-            "votes": got, "need": need, "resume": result}
+            "votes": got, "need": need,
+            "escalated": bool(ap.get("escalated_at")), "resume": result}
 
 
 @app.post("/job/api/tick")

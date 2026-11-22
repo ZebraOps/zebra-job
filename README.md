@@ -302,6 +302,34 @@ zz-c 1 票 → approved 3/3 → 后续步骤执行 → run success (DELETE 405 �
 页面：`POST /job/api/risk/preview` 供表单实时提示（`评分 4 · DELETE 请求 +3、目标是生产环境`），
 让人在保存前就看到「这条编排至少 3 人批」。
 
+## 六点九九九九、审批超时的分级处理
+
+「到期即中止」太粗暴：多数没批不是拒绝，是当事人不在电脑前。所以分两段：
+
+```
+pending ──(timeout_minutes 到)──> escalated（发 P1 提醒，进入宽限，仍可批准）
+                                   └─(grace 到仍没人批)──> expired（中止执行）
+```
+
+| 字段 | 说明 |
+|---|---|
+| `timeout_minutes` | 到点先升级（默认 60） |
+| `on_timeout` | `escalate`（默认，先提醒后宽限）/ `abort`（到点直接中止） |
+| `grace_minutes` | 宽限期（默认 15）：这段时间内批准仍然有效 |
+
+实测四条路径：
+
+```
+escalate：approval -> pending | escalated=true | grace=true | 超时未审批，已升级提醒
+          告警中心收到 ApprovalOverdue P1「审批超时未处理：1-确认（重启 prod-db-01 的数据库）」
+宽限内批准：decide approve -> approved，resume success，步骤 1/2 全 success
+宽限过期 ：status=expired，run failed，后续步骤 skipped
+abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
+```
+
+**升级提醒走告警通道而不是只写日志**：日志没人盯，值班看的是告警中心；同一条通道
+才能被静默、被升级、被统计。
+
 ## 七、已知限制（诚实清单）
 
 1. **无 UI**：只能通过 API 管理任务，后台页面在 P1。

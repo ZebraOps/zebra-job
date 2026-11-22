@@ -157,6 +157,8 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                 _render(step.get("prompt") or "请确认是否继续执行后续步骤", params),
                 int(step.get("timeout_minutes") or 60),
                 need,
+                int(step.get("grace_minutes", 15) or 0),
+                str(step.get("on_timeout") or "escalate"),
             )
             results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
                             "status": "blocked", "approval_id": approval["id"],

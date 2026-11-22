@@ -6,13 +6,4 @@
 ALTER TABLE job_approvals ADD COLUMN IF NOT EXISTS min_approvals integer NOT NULL DEFAULT 1;
 ALTER TABLE job_approvals ADD COLUMN IF NOT EXISTS votes jsonb NOT NULL DEFAULT '[]'::jsonb;
 
--- 视图补上票数与要求，页面直接显示「1/2 已批准」
-DROP VIEW IF EXISTS v_pending_approvals;
-CREATE VIEW v_pending_approvals AS
-SELECT a.id, a.job_id, j.name AS job_name, a.run_id, a.step_index, a.step_name,
-       a.prompt, a.requested_at, a.expires_at, a.min_approvals,
-       jsonb_array_length(a.votes) AS vote_count,
-       a.votes
-FROM job_approvals a JOIN jobs j ON j.id = a.job_id
-WHERE a.status = 'pending'
-ORDER BY a.requested_at ASC;
+-- 视图定义见 005_approval_escalation.sql（只保留一处定义，避免重放时列不匹配）

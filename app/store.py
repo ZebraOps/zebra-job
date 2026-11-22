@@ -239,13 +239,18 @@ def reap_stale_runs(max_age_s: int = 900) -> int:
 
 # ---------------------------------------------------------------- 审批
 def create_approval(job_id: int, run_id: int, step_index: int, step_name: str, prompt: str,
-                    timeout_min: int, min_approvals: int = 1) -> dict:
+                    timeout_min: int, min_approvals: int = 1,
+                    grace_min: int = 15, on_timeout: str = "escalate") -> dict:
     with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
-            """INSERT INTO job_approvals (job_id, run_id, step_index, step_name, prompt, expires_at, min_approvals)
-               VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval, %s)
+            """INSERT INTO job_approvals
+                 (job_id, run_id, step_index, step_name, prompt, expires_at, min_approvals,
+                  grace_minutes, on_timeout)
+               VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval, %s, %s, %s)
                RETURNING *""",
-            (job_id, run_id, step_index, step_name, prompt, max(1, timeout_min), max(1, min(5, min_approvals))),
+            (job_id, run_id, step_index, step_name, prompt, max(1, timeout_min),
+             max(1, min(5, min_approvals)), max(0, min(1440, grace_min)),
+             "escalate" if on_timeout != "abort" else "abort"),
         )
         return dict(cur.fetchone())
 
@@ -309,15 +314,44 @@ def decide_approval(approval_id: int, approve: bool, actor: str, reason: str = "
         return dict(cur.fetchone())
 
 
-def expire_approvals() -> list[dict]:
+def expire_approvals() -> dict:
+    """审批超时的两阶段处理。
+
+    escalate：到点先提醒 + 进入宽限（状态仍是 pending，还能批），返回 `escalated`；
+    expire  ：宽限也过了才判过期并中止执行，返回 `expired`。
+
+    分两步的原因：多数「没人批」不是拒绝，是当事人不在电脑前。直接判死既冤枉流程，
+    也丢掉这次处置；但一直挂着又会占住 forbid 任务，所以必须有兜底。
+    """
+    escalated: list[dict] = []
+    expired: list[dict] = []
     with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        # ① 首次超时 → 升级（on_timeout=abort 的走 ② 直接过期，不进宽限）
         cur.execute(
             """UPDATE job_approvals
-               SET status='expired', decided_at=now(), decided_by='system', reason='超时未审批'
-               WHERE status='pending' AND expires_at < now()
+               SET escalated_at=now(),
+                   grace_until=now() + (grace_minutes || ' minutes')::interval,
+                   reason='超时未审批，已升级提醒'
+               WHERE status='pending' AND expires_at < now() AND escalated_at IS NULL
+                 AND on_timeout='escalate'
                RETURNING *"""
         )
-        return [dict(r) for r in cur.fetchall()]
+        escalated = [dict(r) for r in cur.fetchall()]
+
+        # ② 宽限结束 → 过期
+        cur.execute(
+            """UPDATE job_approvals
+               SET status='expired', decided_at=now(), decided_by='system',
+                   reason=CASE WHEN on_timeout='abort'
+                               THEN '超时未审批（策略=直接中止）'
+                               ELSE '超时未审批（含宽限期）' END
+               WHERE status='pending'
+                 AND ((on_timeout='abort' AND expires_at < now())
+                   OR (grace_until IS NOT NULL AND grace_until < now()))
+               RETURNING *"""
+        )
+        expired = [dict(r) for r in cur.fetchall()]
+    return {"escalated": escalated, "expired": expired}
 
 
 def set_run_blocked(run_id: int, detail: dict) -> None:

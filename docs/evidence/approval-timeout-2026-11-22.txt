@@ -1,0 +1,20 @@
+=== 审批超时分级处理 验收 2026-11-22 ===
+
+流程：pending --超时--> escalated(发P1,进宽限,仍可批) --宽限结束--> expired(中止)
+
+① escalate 路径（timeout=1min, grace=2min，用 SQL 把 expires_at 调到过去）
+   stage1: pending | escalated_at=09:42:02 | grace_until=09:44:02 | '超时未审批，已升级提醒'
+   告警中心: id=37 P1 firing 「审批超时未处理：1-确认（重启 prod-db-01 的数据库）」
+② 宽限期内批准（关键：升级不等于判死）
+   decide approve -> approval.status=approved, resume=success
+   run 19330 success，步骤1/2 全 success
+③ 宽限过期
+   status=expired | '超时未审批（含宽限期）' | run failed，步骤2 skipped
+④ on_timeout=abort（到点直接中止，不留宽限）
+   expired | escalated=false | '超时未审批（策略=直接中止）' | run failed
+
+页面：待审批表新增「超时」列（已升级 / N 分钟后 / 待升级）；编排表单审批分支新增
+      「超时后」（升级提醒/直接中止）与「宽限（分钟）」。
+
+踩坑：① job-b（leader）没跟着重启，仍用旧代码把审批直接判过期 —— 双副本改动必须一起重启；
+      ② if 判重时先写了调用再写定义，导致 NameError（函数体没插进去），tick 每轮异常。
