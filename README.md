@@ -7,6 +7,22 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 - 不做编排引擎：多步骤、依赖、审批、回滚属于 ZebraAgent 的 runbook（预案库），ZebraJob 只负责「按计划启动 runbook」。
 - 不做可视化拖拽、分布式分片、跨机房主备——没有对应场景。
 
+## 现状速览（2026-11-22）
+
+| 能力 | 说明 |
+|---|---|
+| 调度 | cron（5 段，Asia/Shanghai）/ interval / once；租约选主、多副本防双跑、僵尸回收 |
+| 执行 | HTTP 与内建任务；失败重试与退避；并发 forbid/allow/replace；错过 skip/run_once/catch_up |
+| 编排 | 顺序 steps、`expect_status`、`verify` 验证门禁、`on_failure` 失败策略、`when` 条件跳过 |
+| 参数化 | `{{var}}`（by-name 与手动执行都支持；审批挂起期间参数持久化） |
+| 审批 | 人工步骤、**多人批准**（同人不可重复计票、单否决）、**风险定档**（声明只能加严）、**超时分级**（升级→宽限→中止） |
+| 权限 | 审批身份取网关注入 `X-User-Name`；decide 仅高危角色 |
+| 运维 | 执行记录 TTL（`jobruns.prune`，保留 30 天）；失败/恢复/审批升级都进 ZebraAlert |
+
+端口 4128（job-a）/ 4129（job-b）；经网关 `/job` 暴露。
+
+
+
 ## 一、解决什么问题
 
 平台里原本有三处各写一套定时逻辑（告警探测 tick、告警升级扫描、CICD 的 K8s CronJob 管理），
