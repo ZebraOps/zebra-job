@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 
 import httpx
@@ -131,10 +132,42 @@ def _loop() -> None:
             log.warning("tick 异常: %s", exc)
 
 
+def _seed_demo_jobs() -> None:
+    """演示栈用：库里没有任务时，建三条标准任务（探测 tick / 升级扫描 / 每日摘要）。
+
+    只在 ZEBRA_JOB_SEED_DEMO=1 时执行，且只在「一条任务都没有」时执行——
+    演示栈要的是打开就有东西看，不是每次重启都重复灌。
+    """
+    if os.getenv("ZEBRA_JOB_SEED_DEMO", "0").strip() not in ("1", "true", "yes"):
+        return
+    try:
+        if store.list_jobs():
+            return
+        alert = settings.alert_ingest_url.rstrip("/")
+        jobs = [
+            {"name": "alert.probe.tick", "kind": "interval", "interval_s": 10, "target_type": "http",
+             "target": f"{alert}/alert/api/probes/tick", "method": "POST", "timeout_s": 10,
+             "concurrency": "forbid", "severity": "P2", "notify_alert": True},
+            {"name": "alert.escalate", "kind": "interval", "interval_s": 30, "target_type": "http",
+             "target": f"{alert}/alert/api/escalate/run?minutes=10", "method": "POST", "timeout_s": 10,
+             "concurrency": "forbid", "severity": "P2", "notify_alert": False},
+            {"name": "alert.digest-daily", "kind": "cron", "cron": "0 9 * * *", "target_type": "http",
+             "target": f"{alert}/alert/api/digest/send?hours=24", "method": "POST", "timeout_s": 20,
+             "concurrency": "forbid", "severity": "P2", "notify_alert": True},
+        ]
+        now = datetime.now(timezone.utc)
+        for body in jobs:
+            store.create_job(body, _compute_next(body, now))
+        log.info("演示任务已创建：%d 条", len(jobs))
+    except Exception as exc:  # noqa: BLE001 —— 种子失败不能挡住启动
+        log.warning("演示任务创建失败（忽略）：%s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if settings.autoinit:
         db.init_schema()
+        _seed_demo_jobs()
     t = threading.Thread(target=_loop, name="zebrajob-scheduler", daemon=True)
     t.start()
     yield
