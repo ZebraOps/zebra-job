@@ -240,19 +240,53 @@ def reap_stale_runs(max_age_s: int = 900) -> int:
 # ---------------------------------------------------------------- 审批
 def create_approval(job_id: int, run_id: int, step_index: int, step_name: str, prompt: str,
                     timeout_min: int, min_approvals: int = 1,
-                    grace_min: int = 15, on_timeout: str = "escalate") -> dict:
+                    grace_min: int = 15, on_timeout: str = "escalate",
+                    approver_group: list[str] | None = None,
+                    route_rule_id: int | None = None, route_name: str = "") -> dict:
     with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
             """INSERT INTO job_approvals
                  (job_id, run_id, step_index, step_name, prompt, expires_at, min_approvals,
-                  grace_minutes, on_timeout)
-               VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval, %s, %s, %s)
+                  grace_minutes, on_timeout, approver_group, route_rule_id, route_name)
+               VALUES (%s, %s, %s, %s, %s, now() + (%s || ' minutes')::interval, %s, %s, %s,
+                       %s::jsonb, %s, %s)
                RETURNING *""",
             (job_id, run_id, step_index, step_name, prompt, max(1, timeout_min),
              max(1, min(5, min_approvals)), max(0, min(1440, grace_min)),
-             "escalate" if on_timeout != "abort" else "abort"),
+             "escalate" if on_timeout != "abort" else "abort",
+             psycopg2.extras.Json(approver_group or []), route_rule_id, (route_name or "")[:80]),
         )
         return dict(cur.fetchone())
+
+
+def list_approval_rules() -> list[dict]:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT * FROM job_approval_rules ORDER BY priority, id")
+        return [dict(r) for r in cur.fetchall()]
+
+
+def upsert_approval_rule(name: str, priority: int, match: dict, approvers: list[str],
+                         min_approvals: int = 0, enabled: bool = True, note: str = "") -> dict:
+    with conn() as c, c.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(
+            """INSERT INTO job_approval_rules (name, priority, match, approvers, min_approvals, enabled, note)
+               VALUES (%s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
+               ON CONFLICT (name) DO UPDATE SET
+                 priority=EXCLUDED.priority, match=EXCLUDED.match, approvers=EXCLUDED.approvers,
+                 min_approvals=EXCLUDED.min_approvals, enabled=EXCLUDED.enabled,
+                 note=EXCLUDED.note, updated_at=now()
+               RETURNING *""",
+            (name[:80], priority, psycopg2.extras.Json(match or {}),
+             psycopg2.extras.Json([str(x)[:64] for x in (approvers or [])]),
+             max(0, min(5, min_approvals)), bool(enabled), (note or "")[:200]),
+        )
+        return dict(cur.fetchone())
+
+
+def delete_approval_rule(name: str) -> bool:
+    with conn() as c, c.cursor() as cur:
+        cur.execute("DELETE FROM job_approval_rules WHERE name=%s", (name[:80],))
+        return cur.rowcount > 0
 
 
 def get_approval(approval_id: int) -> dict | None:

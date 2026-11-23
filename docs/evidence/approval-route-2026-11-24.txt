@@ -1,0 +1,36 @@
+=== 审批按业务域路由 验收 2026-11-24 ===
+
+问题：审批只记「谁批的」，不判断「谁该批」——P0 删库的审批，任何有权限的人都点得下去。
+
+模型（迁移 017）
+  job_approval_rules   name / priority / enabled / match{host,method,job_name,keyword} / approvers[] / min_approvals
+  job_approvals        + approver_group（建单时快照）/ route_rule_id / route_name
+  匹配条件全部给定时是 AND；priority 小的先匹配，命中即停；空条件不保存（否则一条空规则吞掉全部审批）
+
+① 试算（页面）
+   任务 db-cutover / 步骤 删库 / 目标 http://db.internal/x / DELETE
+   → 命中 db-prod-delete · 审批人 大明 · 至少 2 人
+   同样内容把方法改 POST → 没有命中任何规则（→ 不限制审批人，旧行为）
+
+② 建单快照
+   pg-maintenance 运行 → approval 121：route_name=pg-domain, approver_group=["小王"], min_approvals=1
+   （approver_group 是快照：事后改规则不改写历史，复盘要看当时谁有资格批）
+
+③ 校验
+   名单外的「大明」投票 → 403「这条审批属于「pg-domain」，审批人：小王」
+   名单内的「小王」投票 → 200 approved，run 恢复
+
+④ 双人 + 域内多人
+   audit-scan 命中 audit-two（审批人 大明/小王，min 2）→ need=2（规则把声明值 1 抬到 2）
+   大明 第一票 → pending 1/2；路人 → 403；大明 再投 → 409（同人不可重复计票）；小王 → approved，run 恢复成功
+
+⑤ 规则只能加严
+   最终人数 = max(步骤声明, 风险定档, 规则 min_approvals)，不存在「填个小数字绕过」
+
+⑥ 单测 21/21（新增 tests/test_approval_route.py 5 条：优先级/关键字命中/禁用与空规则/wildcard/名单与工号后缀）
+⑦ 页面：任务调度新增「审批路由」抽屉（规则表 + 新建/编辑 + 试算）；待审批表新增「该谁批」列
+
+已知限制
+  - 没有「超管绕过」：绕过一次等于没路由；要放开就在审批人里写 *
+  - 审批人按**显示名**比对；网关注入的 X-User-Name 若为中文需确保编码一致（当前生产用 ASCII 用户名）
+  - 名单里的人离职/调岗不会自动失效，需要手动改规则

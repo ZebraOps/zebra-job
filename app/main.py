@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import cron as cron_mod
-from . import db, risk, runner, store
+from . import approval_route, db, risk, runner, store
 from .config import settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -329,6 +329,59 @@ class DecideBody(BaseModel):
     reason: str = ""
 
 
+class RuleBody(BaseModel):
+    name: str
+    priority: int = 100
+    enabled: bool = True
+    match: dict[str, Any] = {}
+    approvers: list[str] = []
+    min_approvals: int = 0
+    note: str = ""
+
+
+class RulePreviewBody(BaseModel):
+    job_name: str = ""
+    target: str = ""
+    method: str = "GET"
+    step_name: str = ""
+
+
+@app.get("/job/api/approval-rules")
+def list_rules() -> dict:
+    rows = store.list_approval_rules()
+    return {"items": rows, "count": len(rows)}
+
+
+@app.put("/job/api/approval-rules")
+def save_rule(body: RuleBody) -> dict:
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="规则名不能为空")
+    if not (body.match or {}):
+        raise HTTPException(status_code=400, detail="匹配条件不能为空（空规则会吞掉全部审批）")
+    return store.upsert_approval_rule(body.name.strip(), int(body.priority), body.match,
+                                      body.approvers, int(body.min_approvals),
+                                      bool(body.enabled), body.note)
+
+
+@app.delete("/job/api/approval-rules/{name}")
+def drop_rule(name: str) -> dict:
+    return {"ok": store.delete_approval_rule(name)}
+
+
+@app.post("/job/api/approval-rules/preview")
+def preview_rule(body: RulePreviewBody) -> dict:
+    """给一条未来的审批算一下：会命中哪条规则、该谁批。"""
+    step = {"target": body.target, "method": body.method, "name": body.step_name}
+    job = {"name": body.job_name}
+    rule = approval_route.pick(store.list_approval_rules(), step, job)
+    return {
+        "matched": bool(rule),
+        "rule": (rule or {}).get("name") or "",
+        "approvers": approval_route.approvers_of(rule),
+        "min_approvals": int((rule or {}).get("min_approvals") or 0),
+    }
+
+
 @app.post("/job/api/approvals/{approval_id}/decide")
 def decide(approval_id: int, body: DecideBody,
            x_user_name: str | None = Header(default=None),
@@ -341,6 +394,18 @@ def decide(approval_id: int, body: DecideBody,
     actor = x_user_name or body.actor
     if x_user_id:
         actor = f"{actor}({x_user_id})"
+
+    # 业务域路由：这条审批指定了审批人，就只有名单里的人能投。
+    # 不做「超管绕过」——绕过一次就等于没路由；名单里写 "*" 才是不限。
+    cur_ap = store.get_approval(approval_id)
+    if cur_ap and cur_ap.get("status") == "pending":
+        group = cur_ap.get("approver_group") or []
+        if not approval_route.allows(group, actor):
+            raise HTTPException(
+                status_code=403,
+                detail=f"这条审批属于「{cur_ap.get('route_name') or '指定域'}」，审批人：{'、'.join(group)}",
+            )
+
     ap = store.decide_approval(approval_id, body.approve, actor, body.reason)
     if not ap:
         raise HTTPException(status_code=409, detail="审批不存在或已被处理")

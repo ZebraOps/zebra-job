@@ -176,6 +176,27 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
 3. **人工审批节点不在这里**：审批属于 ZebraAgent 的 runbook 能力；
    需要审批时，把「调 ZebraAgent 审批接口」作为一个 step，而不是在调度器里实现等待。
 
+## 六点九七、审批按业务域路由
+
+审批原来只记「谁批的」，不判断「谁该批」——P0 删库的审批，任何有权限的人都点得下去，
+包括不知道这个库干什么的人。
+
+```json
+{"name":"db-prod-delete","priority":10,
+ "match":{"host":"db.internal","method":"DELETE"},
+ "approvers":["大明"],"min_approvals":2}
+```
+
+- **匹配条件是全 AND**：`host` / `method` / `job_name`（支持 `*`）/ `keyword`（任务名+步骤名+地址里包含）。
+  空条件不会被保存——一条空规则会吞掉全部审批。
+- **priority 小的先匹配，命中即停**。
+- **审批人只能是名单里的**（`*` 或空 = 不限）。不做超管绕过：绕过一次就等于没路由。
+- **人数只能加严**：`max(步骤声明, 风险定档, 规则 min_approvals)`。
+- **建单时快照** `approver_group`：事后改规则不改写历史，复盘要看当时谁有资格批。
+
+页面在「任务调度 → 审批路由」，带**试算**：填一个假设的步骤，看它会命中哪条、该谁批。
+改完规则先试算，比等真触发再发现归属错了便宜。
+
 ## 六点九五、步骤级重试
 
 ```json

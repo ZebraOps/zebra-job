@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 import httpx
 import psycopg2.extras
 
-from . import risk, store
+from . import approval_route, risk, store
 from .config import settings
 
 log = logging.getLogger("zebrajob.runner")
@@ -166,6 +166,13 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
             ra = risk.assess([x for x in guarded if str(x.get("type") or "http") != "approval"])
             declared = int(step.get("min_approvals") or 1)
             need, raised = risk.effective_approvals(declared, ra["required"])
+
+            # 业务域路由：这条审批该由谁批。规则只能加严人数，不能放宽（和风险定档一致）。
+            route = approval_route.pick(store.list_approval_rules(), step, job)
+            approvers = approval_route.approvers_of(route)
+            if route and int(route.get("min_approvals") or 0) > 0:
+                need, raised2 = risk.effective_approvals(need, int(route["min_approvals"]))
+                raised = raised or raised2
             approval = store.create_approval(
                 int(job["id"]), run_id, idx, step.get("name") or f"审批 {idx}",
                 _render(step.get("prompt") or "请确认是否继续执行后续步骤", params),
@@ -173,6 +180,9 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                 need,
                 int(step.get("grace_minutes", 15) or 0),
                 str(step.get("on_timeout") or "escalate"),
+                approver_group=approvers,
+                route_rule_id=(route or {}).get("id"),
+                route_name=(route or {}).get("name") or "",
             )
             results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
                             "status": "blocked", "approval_id": approval["id"],
@@ -180,7 +190,9 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                             "min_approvals": int(approval.get("min_approvals") or 1),
                             "min_approvals_declared": declared,
                             "risk": ra,
-                            "risk_raised": raised})
+                            "risk_raised": raised,
+                            "approvers": approvers,
+                            "route": (route or {}).get("name") or ""})
             store.set_run_blocked(run_id, {"steps": results, "params": params})
             return {"ok": False, "code": None, "error": "", "steps": results,
                     "pending_approval": approval}
