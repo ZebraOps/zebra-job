@@ -99,6 +99,20 @@ def _step_http(step: dict, timeout: float, params: dict | None = None) -> tuple[
     return True, r.status_code, "", out
 
 
+def _transient_failure(code: int | None, err: str) -> bool:
+    """这次失败是否值得重试。
+
+    只重试「网络抖动 / 5xx / 429」这类瞬时故障；
+    4xx 是我们自己把请求写错了，重试一百次也一样——那种应该改配置，不是等它好转。
+    验证失败（动作已成功但状态不对）也不算瞬时：重放动作可能造成重复创建/重复扩容。
+    """
+    if str(err or "").startswith("验证失败"):
+        return False
+    if code is None:  # 连接失败、超时
+        return True
+    return int(code) >= 500 or int(code) == 429
+
+
 def _eval_condition(cond: dict, timeout: float) -> tuple[bool, dict]:
     """条件判定：给一个 URL 和期望（状态码/包含文本），返回是否满足。
 
@@ -193,11 +207,31 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                             "error": "缺少 target"})
             return {"ok": False, "code": None, "error": f"第 {idx} 步缺少 target", "steps": results,
                     "pending_approval": None}
-        try:
-            ok, code, err, detail = _step_http(step, float(job["timeout_s"]), params)
-        except Exception as exc:  # noqa: BLE001
-            ok, code, err, detail = False, None, f"{type(exc).__name__}: {exc}"[:300], {"step": step.get("name")}
-        results.append({**detail, "index": idx, "status": "success" if ok else "failed", "error": err})
+        # 单步重试：只对瞬时故障生效（见 _transient_failure）。
+        # 为什么不在整个 job 层重试：前两步已经生效了，整单重跑会把它们再做一遍。
+        max_retries = max(0, min(int(step.get("retries") or 0), 5))
+        backoff = max(0, min(int(step.get("retry_backoff_s") or 5), 300))
+        attempts = 0
+        attempt_errors: list[str] = []
+        while True:
+            attempts += 1
+            try:
+                ok, code, err, detail = _step_http(step, float(job["timeout_s"]), params)
+            except Exception as exc:  # noqa: BLE001
+                ok, code, err, detail = False, None, f"{type(exc).__name__}: {exc}"[:300], {"step": step.get("name")}
+            if ok or attempts > max_retries or not _transient_failure(code, err):
+                break
+            attempt_errors.append(err)
+            log.warning("步骤重试 job=%s step=%s attempt=%s error=%s",
+                        job.get("id"), idx, attempts, err)
+            if backoff:
+                time.sleep(backoff)
+
+        record = {**detail, "index": idx, "status": "success" if ok else "failed", "error": err,
+                  "attempts": attempts}
+        if attempt_errors:
+            record["attempt_errors"] = attempt_errors
+        results.append(record)
         if not ok:
             if str(step.get("on_failure") or "stop") == "continue":
                 continue

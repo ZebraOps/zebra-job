@@ -1,0 +1,20 @@
+=== 步骤级重试 验收 2026-11-23 ===
+
+语义：retries = 这一步额外尝试次数（0-5）；retry_backoff_s 默认 5，上限 300
+
+① 瞬时故障（目标端口不通 / 网关 502）retries=2 backoff=1s
+   job_runs detail.steps[0].attempts = 3   ✔ 重试生效
+   实测 run 接口耗时 14.4s（两次退避各 1s，其余是连接超时）
+
+② 4xx（404）retries=3
+   attempts = 1，耗时 0.3s   ✔ 不重试（请求写错了，重试没意义）
+
+③ 正常成功 retries=3
+   attempts = 1，status_code 200   ✔ 成功即止
+
+④ 动作成功但验证失败（动作 GET /health 200，验证打到不通的端口）retries=2
+   attempts = 1，error=「验证失败 HTTP 502」   ✔ 不重试
+   这条最要紧：动作可能已经扩容/重建，重放会造成重复副作用
+
+⑤ 单测 16/16（新增 tests/test_step_retry.py 3 条：瞬时判定 / 永久判定 / 验证失败）
+⑥ 页面：步骤卡片「失败后」右侧新增「重试」「间隔(s)」；任务级「重试次数」加 tooltip 说明是整单重跑

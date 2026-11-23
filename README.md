@@ -14,6 +14,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 | 调度 | cron（5 段，Asia/Shanghai）/ interval / once；租约选主、多副本防双跑、僵尸回收 |
 | 执行 | HTTP 与内建任务；失败重试与退避；并发 forbid/allow/replace；错过 skip/run_once/catch_up |
 | 编排 | 顺序 steps、`expect_status`、`verify` 验证门禁、`on_failure` 失败策略、`when` 条件跳过 |
+| 重试 | 任务级 `max_retries`（整单重跑）+ **步骤级 `retries` / `retry_backoff_s`**（只重跑这一步，只对瞬时故障） |
 | 参数化 | `{{var}}`（by-name 与手动执行都支持；审批挂起期间参数持久化） |
 | 审批 | 人工步骤、**多人批准**（同人不可重复计票、单否决）、**风险定档**（声明只能加严）、**超时分级**（升级→宽限→中止） |
 | 权限 | 审批身份取网关注入 `X-User-Name`；decide 仅高危角色 |
@@ -174,6 +175,25 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
    实测：一个返回 200 的动作，验证期望 500 → 记为「验证失败 HTTP 200」。
 3. **人工审批节点不在这里**：审批属于 ZebraAgent 的 runbook 能力；
    需要审批时，把「调 ZebraAgent 审批接口」作为一个 step，而不是在调度器里实现等待。
+
+## 六点九五、步骤级重试
+
+```json
+{"steps":[
+  {"name":"重启服务","target":"http://...","method":"POST","retries":2,"retry_backoff_s":5},
+  {"name":"健康检查","target":"http://.../health","method":"GET"}
+]}
+```
+
+`retries` 是**这一步**额外尝试的次数（0–5），`retry_backoff_s` 是间隔秒（默认 5，上限 300）。
+执行记录里每步多一个 `attempts`，重试过的还有 `attempt_errors`（每次失败的原因）。
+
+三条规则，都是为了别「越重试越糟」：
+
+1. **只重试瞬时故障**：连接失败 / 超时 / 5xx / 429。4xx 是我们把请求写错了，重试一百次也一样。
+2. **验证失败不重试**。动作已经成功（已经扩容了 2 个副本），只是状态还没对上；重放会变成 4 个。
+3. **和任务级 `max_retries` 不是一回事**：任务级失败后**整单重跑**，多步骤里会把前面已生效的步骤再做一遍。
+   多步骤任务请用步骤级；任务级只适合单目标任务。
 
 ## 六点九九、条件步骤（when）
 
