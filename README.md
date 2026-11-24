@@ -1,5 +1,7 @@
 # ZebraJob
 
+[English](./README.en.md) | 中文
+
 ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、执行留痕。
 
 **边界（刻意做窄）**：ZebraJob 只负责「按计划把请求打出去」。
