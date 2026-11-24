@@ -397,6 +397,25 @@ def set_run_blocked(run_id: int, detail: dict) -> None:
 
 
 # ---- 执行记录 TTL ----
+def prune_approvals(days: int = 30) -> dict:
+    """清理已结束的审批记录。
+
+    只删 ended 状态（approved / rejected / expired）——pending 和 escalated 还在等人，
+    删了会让人以为「这件事没人管」。
+    blocked 的执行记录同理保留（由 prune_runs 负责）。
+    """
+    days = max(1, int(days))
+    with conn() as c, c.cursor() as cur:
+        cur.execute(
+            """DELETE FROM job_approvals
+               WHERE status IN ('approved', 'rejected', 'expired')
+                 AND COALESCE(decided_at, requested_at) < now() - (%s || ' days')::interval""",
+            (days,),
+        )
+        n = cur.rowcount
+    return {"approvals": n, "days": days}
+
+
 def prune_runs(days: int = 30) -> dict:
     """清理历史执行记录。保留 running/blocked（还在流程里）与最近 days 天。
 

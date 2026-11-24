@@ -163,11 +163,46 @@ def _seed_demo_jobs() -> None:
         log.warning("演示任务创建失败（忽略）：%s", exc)
 
 
+def _seed_ttl_jobs() -> None:
+    """数据生命周期任务：任何环境下都应该有，所以不挂在演示开关后面。
+
+    三张表会无限增长：告警历史、执行记录、审批记录。各自留 30 天，
+    每天凌晨跑一次（错开时间，避免同一分钟三个任务抢同一条 DB 连接）。
+    """
+    try:
+        existing = {j["name"] for j in store.list_jobs()}
+        alert = settings.alert_ingest_url.rstrip("/")
+        plan = [
+            {"name": "alert.prune-daily", "kind": "cron", "cron": "0 3 * * *",
+             "target_type": "http", "target": f"{alert}/alert/api/maintenance/prune?days=30",
+             "method": "POST", "timeout_s": 60, "severity": "P2", "notify_alert": False},
+            {"name": "jobruns.prune-daily", "kind": "cron", "cron": "30 3 * * *",
+             "target_type": "internal", "target": "jobruns.prune", "method": "POST",
+             "body": {"days": 30}, "timeout_s": 60, "severity": "P2", "notify_alert": False},
+            # 审批是审计材料（谁批了哪次生产变更），留得比执行记录久
+            {"name": "approvals.prune-daily", "kind": "cron", "cron": "0 4 * * *",
+             "target_type": "internal", "target": "approvals.prune", "method": "POST",
+             "body": {"days": 90}, "timeout_s": 60, "severity": "P2", "notify_alert": False},
+        ]
+        now = datetime.now(timezone.utc)
+        made = 0
+        for body in plan:
+            if body["name"] in existing:
+                continue
+            store.create_job(body, _compute_next(body, now))
+            made += 1
+        if made:
+            log.info("TTL 任务已补建：%d 条", made)
+    except Exception as exc:  # noqa: BLE001 —— 种子失败不能挡住启动
+        log.warning("TTL 任务补建失败（忽略）：%s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if settings.autoinit:
         db.init_schema()
         _seed_demo_jobs()
+        _seed_ttl_jobs()
     t = threading.Thread(target=_loop, name="zebrajob-scheduler", daemon=True)
     t.start()
     yield

@@ -38,32 +38,6 @@ def _render(value, params: dict):
 
 
 # ---------------------------------------------------------------- 内建任务
-def _internal_noop(job: dict) -> tuple[bool, int | None, str, dict]:
-    return True, None, "noop ok", {}
-
-
-def _internal_alert_prune(job: dict) -> tuple[bool, int | None, str, dict]:
-    """调 ZebraAlert 的维护接口，清理过期数据（P0 的 TTL 落地点）。"""
-    days = int((job.get("body") or {}).get("days", 30))
-    base = str((job.get("body") or {}).get("alert_url") or settings.alert_ingest_url).rstrip("/")
-    with httpx.Client(timeout=float(job["timeout_s"])) as c:
-        r = c.post(f"{base}/alert/api/maintenance/prune", params={"days": days})
-    ok = r.status_code == 200
-    return ok, r.status_code, r.text[:500], {"days": days}
-
-
-def _internal_runs_prune(job: dict) -> tuple[bool, int | None, str, dict]:
-    """清理本服务的历史执行记录（数据 TTL）。"""
-    days = int((job.get("body") or {}).get("days", 30))
-    result = store.prune_runs(days)
-    return True, None, str(result), result
-
-
-INTERNAL_TASKS = {
-    "noop": _internal_noop,
-    "alert.prune": _internal_alert_prune,
-    "jobruns.prune": _internal_runs_prune,
-}
 
 
 # ---------------------------------------------------------------- 编排：顺序步骤
@@ -332,8 +306,16 @@ def _internal_runs_prune(job: dict) -> tuple[bool, int | None, str, dict]:
     return True, None, str(result), result
 
 
+def _internal_approvals_prune(job: dict) -> tuple[bool, int | None, str, dict]:
+    """清理已结束的审批记录（数据 TTL）。"""
+    days = int((job.get("body") or {}).get("days", 30))
+    result = store.prune_approvals(days)
+    return True, None, str(result), result
+
+
 INTERNAL_TASKS = {
     "noop": _internal_noop,
+    "approvals.prune": _internal_approvals_prune,
     "alert.prune": _internal_alert_prune,
     "jobruns.prune": _internal_runs_prune,
 }
