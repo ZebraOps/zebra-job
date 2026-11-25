@@ -9,7 +9,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 - 不做编排引擎：多步骤、依赖、审批、回滚属于 ZebraAgent 的 runbook（预案库），ZebraJob 只负责「按计划启动 runbook」。
 - 不做可视化拖拽、分布式分片、跨机房主备——没有对应场景。
 
-## 现状速览（2026-11-22）
+## 📊 现状
 
 | 能力 | 说明 |
 |---|---|
@@ -26,7 +26,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 
 
 
-## 一、解决什么问题
+## ❓ 解决什么问题
 
 平台里原本有三处各写一套定时逻辑（告警探测 tick、告警升级扫描、CICD 的 K8s CronJob 管理），
 没有统一执行历史，出问题只能翻日志。ZebraJob 把「按时触发」这件事收敛成一层。
@@ -35,7 +35,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 1. **任务挂了没人知道** → 失败直接灌进 ZebraAlert，走同一套告警去重/静默/升级/推送；恢复时自动发 resolved。
 2. **数据没有生命周期** → `alert.prune` 内建任务每天清理已恢复告警与执行记录。
 
-## 二、核心机制
+## ⚙️ 核心机制
 
 | 机制 | 做法 | 为什么 |
 |---|---|---|
@@ -47,7 +47,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 | **重试** | `max_retries` + `retry_backoff_s`，每次尝试单独记 `attempt` | 重试要能看到「第几次」 |
 | **cron** | 自研 5 段解析，绑定 `Asia/Shanghai` | 少一个部署期依赖；时区必须显式，否则「每天 3 点」会变成 UTC 3 点 |
 
-## 三、数据模型
+## 🗄️ 数据模型
 
 | 表 | 用途 |
 |---|---|
@@ -56,7 +56,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 | `job_locks` | 选主租约 |
 | `v_job_health` | 24h 成功/失败计数（看板用） |
 
-## 四、API
+## 🔌 API
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -90,7 +90,7 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
 }'
 ```
 
-## 五、运行
+## 🚀 运行
 
 ```bash
 # 建库（一次性）
@@ -115,14 +115,14 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 4128
 | `ZEBRA_JOB_ALERT_TOKEN` | 空 | ZebraAlert 入站令牌 |
 | `ZEBRA_JOB_AUTOINIT` | 0 | 启动时自动建表 |
 
-## 六、内建任务
+## 📦 内建任务
 
 | target | 作用 | 说明 |
 |---|---|---|
 | `noop` | 空任务 | 验证调度链路 |
 | `alert.prune` | 调 ZebraAlert `/alert/api/maintenance/prune?days=N` | 清理已恢复告警/事件/通知/探测记录 |
 
-## 六点五、平台标准任务（调度收编）
+## 📋 平台标准任务（调度收编）
 
 原本散在 ZebraAlert 里的两处定时线程（探测 tick 5s、升级扫描 30s）已收编为 ZebraJob 任务，
 `ZEBRA_ALERT_INTERNAL_SCHED=0` 关掉内置线程，执行历史统一落在 `job_runs`。
@@ -143,7 +143,7 @@ python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128   # 幂等，已
 另外探测 tick 从「服务自己起线程」变成「外部驱动」，重启 ZebraAlert 不会再出现
 「线程没起来但服务看着是健康的」这种假象。
 
-## 六点八、任务编排（顺序步骤）
+## 🧩 任务编排（顺序步骤）
 
 一个任务可以有 `steps`：非空时按顺序执行，忽略 `target`。每步可带 `verify`，
 用一次检查确认「动作做了」并且「效果达成了」。
@@ -178,7 +178,7 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
 3. **人工审批节点不在这里**：审批属于 ZebraAgent 的 runbook 能力；
    需要审批时，把「调 ZebraAgent 审批接口」作为一个 step，而不是在调度器里实现等待。
 
-## 六点九七、审批按业务域路由
+## 🧭 审批按业务域路由
 
 审批原来只记「谁批的」，不判断「谁该批」——P0 删库的审批，任何有权限的人都点得下去，
 包括不知道这个库干什么的人。
@@ -199,7 +199,7 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
 页面在「任务调度 → 审批路由」，带**试算**：填一个假设的步骤，看它会命中哪条、该谁批。
 改完规则先试算，比等真触发再发现归属错了便宜。
 
-## 六点九五、步骤级重试
+## 🔁 步骤级重试
 
 ```json
 {"steps":[
@@ -218,7 +218,7 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
 3. **和任务级 `max_retries` 不是一回事**：任务级失败后**整单重跑**，多步骤里会把前面已生效的步骤再做一遍。
    多步骤任务请用步骤级；任务级只适合单目标任务。
 
-## 六点九九、条件步骤（when）
+## 🔀 条件步骤（when）
 
 任何 HTTP 步骤可以带 `when`：先查一次条件，满足才执行；不满足则**跳过本步**（不是失败）。
 
@@ -249,7 +249,7 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
 | 条件不满足 + `on_skip=continue` | `skipped`（原因：条件不满足） | 继续 | `success` |
 | 条件不满足 + `on_skip=stop` | `skipped` | 后续全部 `skipped` | `failed` |
 
-## 六点九九五、参数化编排（{{var}}）
+## 🏷️ 参数化编排（{{var}}）
 
 步骤里的 `target` / `body` / `headers` / 审批 `prompt` 都支持 `{{var}}` 占位符，
 由触发方通过 `POST /job/api/jobs/by-name/{name}/run` 的 body 注入。
@@ -273,7 +273,7 @@ curl -X POST localhost:4128/job/api/jobs/by-name/runbook-param-demo/run \
 ZebraAlert 的 playbook 会自动带上：`alert_id` / `alert_name` / `severity` / `service` /
 `entity` / `entity_kind` / `entity_id` / `environment` / `signal_kind` / `summary`。
 
-## 六点九九七、审批的权限边界
+## 🔐 审批的权限边界
 
 审批不是「谁点都算」。权限由平台既有 RBAC + 网关执行：
 
@@ -299,7 +299,7 @@ role=4(高危)  POST /job/api/approvals/12/decide    -> 200
 网关会先剔除客户端传来的同名头再注入，所以这两个头在正常链路里不可伪造。
 只有绕过网关直连（本地调试）时才退回请求体里的 actor —— 生产部署必须把所有入口收敛到网关。
 
-## 六点九九八、多级 / 双人审批
+## 👥 多级 / 双人审批
 
 审批步骤可声明 `min_approvals`（1–5，默认 1）。**同一人不能重复计票**，任一人否决即刻中止。
 
@@ -324,7 +324,7 @@ role=4(高危)  POST /job/api/approvals/12/decide    -> 200
 **为什么同一个人不能投两次**：不然「双人审批」只要一个人点两次就破了——这类
 规则写在文档里没用，必须写在数据库约束/接口逻辑里。
 
-## 六点九九九、审批人数由风险定档（声明只能加严）
+## ⚖️ 审批人数由风险定档（声明只能加严）
 
 填表的人自己决定「几个人批」，等于把安全等级交给随手一选——总有一天有人把
 「删除生产数据」填成 1 人，而那一刻不会有任何报警。所以人数由操作本身算：
@@ -361,7 +361,7 @@ zz-c 1 票 → approved 3/3 → 后续步骤执行 → run success (DELETE 405 �
 页面：`POST /job/api/risk/preview` 供表单实时提示（`评分 4 · DELETE 请求 +3、目标是生产环境`），
 让人在保存前就看到「这条编排至少 3 人批」。
 
-## 六点九九九九、审批超时的分级处理
+## ⏰ 审批超时的分级处理
 
 「到期即中止」太粗暴：多数没批不是拒绝，是当事人不在电脑前。所以分两段：
 
@@ -389,9 +389,7 @@ abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
 **升级提醒走告警通道而不是只写日志**：日志没人盯，值班看的是告警中心；同一条通道
 才能被静默、被升级、被统计。
 
-## 七、已知限制（诚实清单）
-
-2026-11-24 复核：页面在 ZebraAdmin `/jobs`（任务 / 待审批 / 执行记录 / 审批路由），「无 UI」这条已不成立。
+## 📌 已知限制（诚实清单）
 
 1. **编排只有「顺序 + 单步条件 + 审批 + 失败中止」**：没有并发分支、没有循环、没有跨步依赖。
 2. **cron 只支持 5 段**：不支持秒级、6 段、`L/W/#`。
@@ -405,7 +403,7 @@ abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
    生产现在用 ASCII 用户名；将来要支持中文名得改成按工号/ID。
 9. **过期审批没有 TTL**：`job_approvals` 里已有 114 条 expired（3 天内），越积越多。
 
-## 八、与其它项目的关系
+## 🔗 与其它项目的关系
 
 ```
 ZebraJob（调度）──HTTP──► ZebraAlert（探测 tick / 摘要 / 清理）
@@ -414,3 +412,24 @@ ZebraJob（调度）──HTTP──► ZebraAlert（探测 tick / 摘要 / 清�
 
 任务失败 ──► POST /alert/api/ingest/generic（signal_kind=job_failure）──► 告警链路
 ```
+
+## 📄 License
+
+[Apache-2.0](./LICENSE)，署名见 [NOTICE](./NOTICE)。
+
+## 🔗 相关仓库
+
+私有 GitLab（ZebraOps 组）：
+
+| 仓库 | 角色 |
+|---|---|
+| [zebra-admin](https://gitlab.com/zebra-ops/zebra-admin) | 前端控制台 |
+| [zebra-gateway](https://gitlab.com/zebra-ops/zebra-gateway) | 网关（鉴权 + 反代） |
+| [zebra-rbac](https://gitlab.com/zebra-ops/zebra-rbac) | 身份与权限中心 |
+| [zebra-cicd](https://gitlab.com/zebra-ops/zebra-cicd) | 发布 / K8s 执行中枢 |
+| [zebra-rag](https://gitlab.com/zebra-ops/zebra-rag) | 知识库与检索 |
+| [zebra-agent](https://gitlab.com/zebra-ops/zebra-agent) | AI 层：MCP 工具面 + 小马助手 |
+| [zebra-alert](https://gitlab.com/zebra-ops/zebraalert) | 告警接入与响应 |
+| [zebra-job](https://gitlab.com/zebra-ops/zebrajob) | 调度与编排（本仓库） |
+| [zebra-ops](https://gitlab.com/zebra-ops/zebraops) | 项目门面 + 一键演示栈 |
+| [zebra-web](https://gitlab.com/zebra-ops/zebraweb) | 官网 |

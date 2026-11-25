@@ -9,15 +9,15 @@ The thin scheduling kernel of ZebraOps: fires HTTP requests on schedule, records
 - No business logic: work bodies live in the target services; the scheduler reads no business tables.
 - No orchestration engine beyond sequential steps; no drag-and-drop designer, no distributed sharding, no cross-datacenter standby.
 
-## Part of ZebraOps
+## 🧭 Part of ZebraOps
 
 [ZebraOps](https://github.com/ZebraOps/zebraops) is an AI-native operations platform built from ten repositories; ZebraJob is the scheduler they share. ZebraAlert drives its probe tick and digest through it, ZebraAgent launches runbooks, ZebraCICD runs timed releases, and ZebraAdmin renders job / approval / run pages at `/jobs`.
 
-## Why this exists
+## ❓ Why this exists
 
 Three components each carried a private timer loop — the alert probe tick, the escalation scan, CICD's CronJob management — with no shared history, so a missed run could only be diagnosed from logs. ZebraJob collapsed "trigger on schedule" into one layer, and because every execution lands in Postgres it also fixed two recurring pains: a dead job was invisible (failures now enter ZebraAlert and recovery posts `resolved`), and data had no lifecycle (built-in prune jobs expire run records, approvals, and alert history daily).
 
-## Capabilities
+## ⚙️ Capabilities
 
 | Area | What it does |
 |---|---|
@@ -37,7 +37,7 @@ Three components each carried a private timer loop — the alert probe tick, the
 
 Ports 4128 / 4129 (`job-a` / `job-b`), gateway `/job`.
 
-## Architecture
+## 🏗️ Architecture
 
 ```
   scheduler thread (tick per ZEBRA_JOB_TICK)
@@ -57,7 +57,7 @@ Ports 4128 / 4129 (`job-a` / `job-b`), gateway `/job`.
   ZebraAlert  POST /alert/api/ingest/generic  (signal_kind=job_failure)
 ```
 
-## Quick start
+## 🚀 Quick start
 
 ```bash
 docker exec zebra-pg psql -U zebra -d postgres -c "CREATE DATABASE zebra_job;"
@@ -85,7 +85,7 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' \
 
 Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with `python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128`; tests run with `pytest tests/`.
 
-## HTTP API
+## 🔌 HTTP API
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -100,7 +100,7 @@ Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with
 | POST | `/job/api/approvals/{id}/decide` | Vote; resumes at the threshold |
 | GET/PUT/DELETE | `/job/api/approval-rules` | List / upsert / delete; `/preview` dry-runs |
 
-## Design decisions
+## 🧠 Design decisions
 
 **The boundary is enforced in code.** The scheduler reads `jobs`, `job_runs`, `job_locks`, and its approval tables — nothing else; anything touching business data belongs in the target service.
 
@@ -112,7 +112,7 @@ Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with
 
 **History is append-only.** Runs are never edited except to leave `running`; approvals keep every vote; rule edits do not reach backwards.
 
-## Known limitations
+## 📌 Known limitations
 
 1. **Orchestration is sequential plus conditions plus approvals plus fail-fast.** No parallel branches, no loops, no cross-step dependencies.
 2. **cron is 5 fields only.** No seconds, no 6-field form, no `L` / `W` / `#`.
@@ -124,6 +124,23 @@ Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with
 8. **Approval routing matches display names.** Non-ASCII names in `X-User-Name` carry encoding risk (the header should be ASCII); production uses ASCII usernames, so CJK names need routing by employee ID.
 9. **Expired approvals have no TTL of their own**; the `approvals.prune` job keeps them from piling up.
 
-## License
+## 📄 License
 
 Apache License 2.0 — see [LICENSE](./LICENSE). Notices in [NOTICE](./NOTICE).
+
+## 🔗 Related Repositories
+
+Private GitLab (`zebra-ops` group):
+
+| Repo | Role |
+|---|---|
+| [zebra-admin](https://gitlab.com/zebra-ops/zebra-admin) | Frontend console |
+| [zebra-gateway](https://gitlab.com/zebra-ops/zebra-gateway) | Gateway (auth + reverse proxy) |
+| [zebra-rbac](https://gitlab.com/zebra-ops/zebra-rbac) | Identity and permission centre |
+| [zebra-cicd](https://gitlab.com/zebra-ops/zebra-cicd) | Release / Kubernetes execution hub |
+| [zebra-rag](https://gitlab.com/zebra-ops/zebra-rag) | Knowledge base and retrieval |
+| [zebra-agent](https://gitlab.com/zebra-ops/zebra-agent) | AI layer: MCP tool surface + assistant |
+| [zebra-alert](https://gitlab.com/zebra-ops/zebraalert) | Alert intake and response |
+| [zebra-job](https://gitlab.com/zebra-ops/zebrajob) | Scheduler and orchestration (this repo) |
+| [zebra-ops](https://gitlab.com/zebra-ops/zebraops) | Project front door + one-command demo stack |
+| [zebra-web](https://gitlab.com/zebra-ops/zebraweb) | Marketing site |
