@@ -421,8 +421,27 @@ def _internal_approvals_prune(job: dict) -> tuple[bool, int | None, str, dict]:
     return True, None, str(result), result
 
 
+def _internal_alert_stale(job: dict) -> tuple[bool, int | None, str, dict]:
+    """陈旧告警判死（每天）。
+
+    只判死**机器产生**的告警（job_failure / probe）：它们有明确的生命周期，
+    长时间没动静就是「这次执行早结束了」。人工与 webhook 进来的不碰——
+    那些可能是上游不再重发，不代表问题解决了。
+    """
+    body = job.get("body") or {}
+    hours = int(body.get("hours", 72))
+    kinds = str(body.get("kinds") or "job_failure,probe")
+    base = str(body.get("alert_url") or settings.alert_ingest_url).rstrip("/")
+    with httpx.Client(timeout=float(job["timeout_s"])) as c:
+        r = c.post(f"{base}/alert/api/maintenance/stale",
+                   params={"hours": hours, "force": "true", "dry": "false", "kinds": kinds})
+    ok = r.status_code == 200
+    return ok, r.status_code, r.text[:500], {"hours": hours, "kinds": kinds}
+
+
 INTERNAL_TASKS = {
     "noop": _internal_noop,
+    "alert.stale": _internal_alert_stale,
     "approvals.prune": _internal_approvals_prune,
     "alert.prune": _internal_alert_prune,
     "jobruns.prune": _internal_runs_prune,

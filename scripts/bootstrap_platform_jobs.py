@@ -33,6 +33,14 @@ JOBS = [
         "timeout_s": 15, "severity": "P1", "notify_alert": False, "concurrency": "forbid",
     },
     {
+        # 陈旧告警判死：只碰 job_failure / probe 这类机器告警，72 小时没动静就判过期。
+        # 不判死的话事件永远关不掉（成员一直 firing），「进行中事件」会越积越多。
+        "name": "alert.stale-daily", "kind": "cron", "cron": "20 3 * * *",
+        "target_type": "internal", "target": "alert.stale",
+        "body": {"hours": 72, "kinds": "job_failure,probe"},
+        "severity": "P2", "notify_alert": True, "concurrency": "forbid",
+    },
+    {
         "name": "alert.prune-daily", "kind": "cron", "cron": "0 3 * * *",
         "target_type": "internal", "target": "alert.prune", "body": {"days": 30},
         "severity": "P2", "notify_alert": True, "concurrency": "forbid",
