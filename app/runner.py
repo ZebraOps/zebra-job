@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 import httpx
@@ -111,9 +112,80 @@ def _eval_condition(cond: dict, timeout: float) -> tuple[bool, dict]:
     return ok, detail
 
 
+MAX_PARALLEL = 4          # 一个并发组最多同时打出去几个请求
+
+
+def _plan_units(steps: list[dict]) -> list[list[tuple[int, dict]]]:
+    """把 steps 切成「执行单元」：默认每步一个单元；连续的同名 group 合成一个并发单元。
+
+    三条约束，都是为了避免「看起来并行、其实不可推理」：
+      1. 同名 group 必须连续 —— 中间隔了一个无组步骤，说明作者的心智模型和实际执行不一致。
+      2. 并发组里不能放审批节点 —— 审批会让整个 run 挂起，组里其他步骤打完就没人收了。
+      3. 组内并发不改变记录顺序：结果一律按 index 排回去。
+    """
+    units: list[list[tuple[int, dict]]] = []
+    seen: set[str] = set()
+    i = 0
+    while i < len(steps):
+        group = str(steps[i].get("group") or "").strip()
+        if not group:
+            units.append([(i + 1, steps[i])])
+            i += 1
+            continue
+        if group in seen:
+            raise ValueError(f"并发组「{group}」的步骤必须连在一起：第 {i + 1} 步之前已经出现过这个组")
+        unit: list[tuple[int, dict]] = []
+        while i < len(steps) and str(steps[i].get("group") or "").strip() == group:
+            unit.append((i + 1, steps[i]))
+            i += 1
+        if len(unit) > 1 and any(str(x.get("type") or "http") == "approval" for _, x in unit):
+            raise ValueError(f"并发组「{group}」里不能有审批步骤：审批要挂起整个任务，并行时无人承接")
+        seen.add(group)
+        units.append(unit)
+    return units
+
+
+def _backoff_seconds(base: int, attempt: int) -> int:
+    """指数退避：base → 2×base → 4×base …，封顶 300s。
+
+    固定间隔在源端「正在恢复」时会持续压着打；指数退避给对端留出恢复窗口。
+    """
+    if base <= 0:
+        return 0
+    return min(300, int(base) * (2 ** max(0, attempt - 1)))
+
+
+def _run_http_step(idx: int, step: dict, params: dict, timeout_s: float) -> dict:
+    """跑一个 HTTP 步骤（含重试），返回执行记录。并发组里每步各占一个线程调用它。"""
+    max_retries = max(0, min(int(step.get("retries") or 0), 5))
+    backoff = max(0, min(int(step.get("retry_backoff_s") or 5), 300))
+    attempts = 0
+    attempt_errors: list[str] = []
+    started = time.monotonic()
+    while True:
+        attempts += 1
+        try:
+            ok, code, err, detail = _step_http(step, timeout_s, params)
+        except Exception as exc:  # noqa: BLE001
+            ok, code, err, detail = False, None, f"{type(exc).__name__}: {exc}"[:300], {"step": step.get("name")}
+        if ok or attempts > max_retries or not _transient_failure(code, err):
+            break
+        attempt_errors.append(err)
+        log.warning("步骤重试 step=%s attempt=%s error=%s", idx, attempts, err)
+        wait = _backoff_seconds(backoff, attempts)
+        if wait:
+            time.sleep(wait)
+
+    record = {**detail, "index": idx, "status": "success" if ok else "failed", "error": err,
+              "attempts": attempts, "duration_ms": int((time.monotonic() - started) * 1000)}
+    if attempt_errors:
+        record["attempt_errors"] = attempt_errors
+    return record
+
+
 def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
                    prior: list[dict] | None = None) -> dict:
-    """顺序执行 steps。遇到 type=approval 的步骤会挂起并返回 pending_approval。
+    """执行 steps。同名 group 的步骤并发，其余按顺序。
 
     返回 dict：
       ok / code / error / steps / pending_approval(run 挂起时非空)
@@ -121,111 +193,147 @@ def _execute_steps(job: dict, run_id: int | None = None, start_index: int = 0,
     steps = job.get("steps") or []
     params = job.get("_params") or {}
     results: list[dict] = list(prior or [])
+    timeout_s = float(job["timeout_s"])
 
-    for idx, step in enumerate(steps, start=1):
-        if idx <= start_index:
+    try:
+        units = _plan_units(steps)
+    except ValueError as exc:
+        return {"ok": False, "code": None, "error": str(exc), "steps": results, "pending_approval": None}
+
+    def skip_rest(from_idx: int, reason: str) -> None:
+        for offset, rest in enumerate(steps[from_idx - 1:], start=from_idx):
+            results.append({"index": offset, "step": rest.get("name") or "?", "status": "skipped",
+                            "error": reason})
+
+    for unit in units:
+        unit_start = unit[0][0]
+        if unit_start <= start_index:
             continue
-        kind = str(step.get("type") or "http")
 
-        # --- 人工审批节点：挂起，等人决定 ---
-        if kind == "approval":
-            if run_id is None:
-                results.append({"index": idx, "step": step.get("name") or f"#{idx}",
-                                "status": "failed", "error": "审批节点必须在有执行记录时使用"})
-                return {"ok": False, "code": None, "error": "审批节点缺少 run_id", "steps": results,
-                        "pending_approval": None}
-            # 风险定档：这个审批「挡住的是后面那些步骤」，按它们的方法/目标算最少人数。
-            # 声明值只能加严不能放宽——把高危操作填成「1 人」不会生效。
-            guarded = steps[idx:]
-            ra = risk.assess([x for x in guarded if str(x.get("type") or "http") != "approval"])
-            declared = int(step.get("min_approvals") or 1)
-            need, raised = risk.effective_approvals(declared, ra["required"])
+        # ---------- 单步：保持原来的语义（审批挂起 / 条件跳过 / 失败回路） ----------
+        if len(unit) == 1:
+            idx, step = unit[0]
+            if str(step.get("type") or "http") == "approval":
+                if run_id is None:
+                    results.append({"index": idx, "step": step.get("name") or f"#{idx}",
+                                    "status": "failed", "error": "审批节点必须在有执行记录时使用"})
+                    return {"ok": False, "code": None, "error": "审批节点缺少 run_id", "steps": results,
+                            "pending_approval": None}
+                guarded = steps[idx:]
+                ra = risk.assess([x for x in guarded if str(x.get("type") or "http") != "approval"])
+                declared = int(step.get("min_approvals") or 1)
+                need, raised = risk.effective_approvals(declared, ra["required"])
 
-            # 业务域路由：这条审批该由谁批。规则只能加严人数，不能放宽（和风险定档一致）。
-            route = approval_route.pick(store.list_approval_rules(), step, job)
-            approvers = approval_route.approvers_of(route)
-            if route and int(route.get("min_approvals") or 0) > 0:
-                need, raised2 = risk.effective_approvals(need, int(route["min_approvals"]))
-                raised = raised or raised2
-            approval = store.create_approval(
-                int(job["id"]), run_id, idx, step.get("name") or f"审批 {idx}",
-                _render(step.get("prompt") or "请确认是否继续执行后续步骤", params),
-                int(step.get("timeout_minutes") or 60),
-                need,
-                int(step.get("grace_minutes", 15) or 0),
-                str(step.get("on_timeout") or "escalate"),
-                approver_group=approvers,
-                route_rule_id=(route or {}).get("id"),
-                route_name=(route or {}).get("name") or "",
-            )
-            results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
-                            "status": "blocked", "approval_id": approval["id"],
-                            "prompt": approval["prompt"], "expires_at": str(approval["expires_at"]),
-                            "min_approvals": int(approval.get("min_approvals") or 1),
-                            "min_approvals_declared": declared,
-                            "risk": ra,
-                            "risk_raised": raised,
-                            "approvers": approvers,
-                            "route": (route or {}).get("name") or ""})
-            store.set_run_blocked(run_id, {"steps": results, "params": params})
-            return {"ok": False, "code": None, "error": "", "steps": results,
-                    "pending_approval": approval}
+                route = approval_route.pick(store.list_approval_rules(), step, job)
+                approvers = approval_route.approvers_of(route)
+                if route and int(route.get("min_approvals") or 0) > 0:
+                    need, raised2 = risk.effective_approvals(need, int(route["min_approvals"]))
+                    raised = raised or raised2
+                approval = store.create_approval(
+                    int(job["id"]), run_id, idx, step.get("name") or f"审批 {idx}",
+                    _render(step.get("prompt") or "请确认是否继续执行后续步骤", params),
+                    int(step.get("timeout_minutes") or 60),
+                    need,
+                    int(step.get("grace_minutes", 15) or 0),
+                    str(step.get("on_timeout") or "escalate"),
+                    approver_group=approvers,
+                    route_rule_id=(route or {}).get("id"),
+                    route_name=(route or {}).get("name") or "",
+                )
+                results.append({"index": idx, "step": step.get("name") or f"审批 {idx}",
+                                "status": "blocked", "approval_id": approval["id"],
+                                "prompt": approval["prompt"], "expires_at": str(approval["expires_at"]),
+                                "min_approvals": int(approval.get("min_approvals") or 1),
+                                "min_approvals_declared": declared,
+                                "risk": ra,
+                                "risk_raised": raised,
+                                "approvers": approvers,
+                                "route": (route or {}).get("name") or ""})
+                store.set_run_blocked(run_id, {"steps": results, "params": params})
+                return {"ok": False, "code": None, "error": "", "steps": results,
+                        "pending_approval": approval}
 
-        # --- 前置条件：不满足则跳过本步（不是失败） ---
-        cond = step.get("when")
-        if isinstance(cond, dict) and cond:
-            met, cdetail = _eval_condition(cond, float(job["timeout_s"]))
-            if not met:
+            cond = step.get("when")
+            if isinstance(cond, dict) and cond:
+                met, cdetail = _eval_condition(cond, timeout_s)
+                if not met:
+                    results.append({"index": idx, "step": step.get("name") or f"#{idx}", "status": "skipped",
+                                    "condition": cdetail, "error": "条件不满足，跳过本步"})
+                    if str(step.get("on_skip") or "continue") == "stop":
+                        skip_rest(idx + 1, "条件未满足，后续未执行")
+                        return {"ok": False, "code": None,
+                                "error": f"第 {idx} 步条件不满足，按 on_skip=stop 中止",
+                                "steps": results, "pending_approval": None}
+                    continue
+
+            if not step.get("target"):
                 results.append({"index": idx, "step": step.get("name") or f"#{idx}", "status": "skipped",
-                                "condition": cdetail,
-                                "error": "条件不满足，跳过本步"})
-                if str(step.get("on_skip") or "continue") == "stop":
-                    for offset, rest in enumerate(steps[idx:], start=idx + 1):
-                        results.append({"index": offset, "step": rest.get("name") or "?",
-                                        "status": "skipped", "error": "条件未满足，后续未执行"})
-                    return {"ok": False, "code": None, "error": f"第 {idx} 步条件不满足，按 on_skip=stop 中止",
+                                "error": "缺少 target"})
+                return {"ok": False, "code": None, "error": f"第 {idx} 步缺少 target", "steps": results,
+                        "pending_approval": None}
+
+            record = _run_http_step(idx, step, params, timeout_s)
+            results.append(record)
+            if record["status"] != "success":
+                if str(step.get("on_failure") or "stop") == "continue":
+                    continue
+                skip_rest(idx + 1, "前序步骤失败，未执行")
+                return {"ok": False, "code": record.get("code"),
+                        "error": f"第 {idx} 步失败：{record.get('error')}",
+                        "steps": results, "pending_approval": None}
+            continue
+
+        # ---------- 并发组：组内同时打，组间串行 ----------
+        group_name = str(unit[0][1].get("group") or "").strip()
+        runnable: list[tuple[int, dict]] = []
+        for idx, step in unit:
+            if not step.get("target"):
+                results.append({"index": idx, "step": step.get("name") or f"#{idx}", "status": "skipped",
+                                "error": "缺少 target"})
+                return {"ok": False, "code": None, "error": f"第 {idx} 步缺少 target", "steps": results,
+                        "pending_approval": None}
+            cond = step.get("when")
+            if isinstance(cond, dict) and cond:
+                met, cdetail = _eval_condition(cond, timeout_s)
+                if not met:
+                    results.append({"index": idx, "step": step.get("name") or f"#{idx}", "status": "skipped",
+                                    "condition": cdetail, "error": "条件不满足，跳过本步"})
+                    continue
+            runnable.append((idx, step))
+
+        if runnable:
+            group_started = time.monotonic()
+            with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(runnable)),
+                                    thread_name_prefix=f"job{job.get('id')}-{group_name}") as pool:
+                futures = {pool.submit(_run_http_step, idx, step, params, timeout_s): idx
+                           for idx, step in runnable}
+                finished: list[dict] = []
+                for fut in as_completed(futures):
+                    try:
+                        finished.append(fut.result())
+                    except Exception as exc:  # noqa: BLE001
+                        finished.append({"index": futures[fut], "step": "?", "status": "failed",
+                                         "error": f"{type(exc).__name__}: {exc}"[:300]})
+            finished.sort(key=lambda r: int(r.get("index") or 0))
+            for rec in finished:
+                rec["group"] = group_name
+            results.extend(finished)
+
+            failed = [r for r in finished if r.get("status") != "success"]
+            if failed:
+                # 组内失败：已经打出去的请求没法撤回，只能如实记录；
+                # on_failure=continue 的步骤不算硬失败，其余按 fail-fast 处理整组。
+                step_by_idx = {i: s for i, s in unit}
+                hard = [r for r in failed
+                        if str((step_by_idx.get(int(r.get("index") or 0)) or {}).get("on_failure") or "stop") != "continue"]
+                if hard:
+                    first = hard[0]
+                    skip_rest(unit[-1][0] + 1, "并发组内步骤失败，后续未执行")
+                    return {"ok": False, "code": first.get("code"),
+                            "error": f"并发组「{group_name}」第 {first.get('index')} 步失败：{first.get('error')}",
                             "steps": results, "pending_approval": None}
-                continue
-
-        # --- 普通 HTTP 步骤 ---
-        if not step.get("target"):
-            results.append({"index": idx, "step": step.get("name") or f"#{idx}", "status": "skipped",
-                            "error": "缺少 target"})
-            return {"ok": False, "code": None, "error": f"第 {idx} 步缺少 target", "steps": results,
-                    "pending_approval": None}
-        # 单步重试：只对瞬时故障生效（见 _transient_failure）。
-        # 为什么不在整个 job 层重试：前两步已经生效了，整单重跑会把它们再做一遍。
-        max_retries = max(0, min(int(step.get("retries") or 0), 5))
-        backoff = max(0, min(int(step.get("retry_backoff_s") or 5), 300))
-        attempts = 0
-        attempt_errors: list[str] = []
-        while True:
-            attempts += 1
-            try:
-                ok, code, err, detail = _step_http(step, float(job["timeout_s"]), params)
-            except Exception as exc:  # noqa: BLE001
-                ok, code, err, detail = False, None, f"{type(exc).__name__}: {exc}"[:300], {"step": step.get("name")}
-            if ok or attempts > max_retries or not _transient_failure(code, err):
-                break
-            attempt_errors.append(err)
-            log.warning("步骤重试 job=%s step=%s attempt=%s error=%s",
-                        job.get("id"), idx, attempts, err)
-            if backoff:
-                time.sleep(backoff)
-
-        record = {**detail, "index": idx, "status": "success" if ok else "failed", "error": err,
-                  "attempts": attempts}
-        if attempt_errors:
-            record["attempt_errors"] = attempt_errors
-        results.append(record)
-        if not ok:
-            if str(step.get("on_failure") or "stop") == "continue":
-                continue
-            for offset, rest in enumerate(steps[idx:], start=idx + 1):
-                results.append({"index": offset, "step": rest.get("name") or "?", "status": "skipped",
-                                "error": "前序步骤失败，未执行"})
-            return {"ok": False, "code": code, "error": f"第 {idx} 步失败：{err}", "steps": results,
-                    "pending_approval": None}
+            log.info("并发组 %s 完成：%s 步，耗时 %dms", group_name, len(finished),
+                     int((time.monotonic() - group_started) * 1000))
 
     return {"ok": True, "code": 200, "error": "", "steps": results, "pending_approval": None}
 

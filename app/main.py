@@ -258,6 +258,20 @@ class JobBody(BaseModel):
     owner: str = "platform"
 
 
+def _validate_steps(body: dict) -> None:
+    """保存时就把并发组结构校验掉，别等到第一次调度才发现编排写错了。
+
+    校验规则与 runner._plan_units 一致（那边也会再拦一次，防止绕过 API 直接写库）。
+    """
+    steps = body.get("steps") or []
+    if not steps:
+        return
+    try:
+        runner._plan_units(steps)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _validate_cron(body: dict) -> None:
     if body.get("kind") == "cron":
         try:
@@ -272,6 +286,7 @@ def _validate_cron(body: dict) -> None:
 def create_job(body: JobBody) -> dict:
     data = body.model_dump()
     _validate_cron(data)
+    _validate_steps(data)
     if data["kind"] == "interval" and data["interval_s"] < 1:
         raise HTTPException(status_code=400, detail="interval_s 必须 >= 1")
     now = datetime.now(timezone.utc)
@@ -293,6 +308,7 @@ def update_job(job_id: int, body: dict[str, Any]) -> dict:
         raise HTTPException(status_code=404, detail="job not found")
     merged = {**current, **body}
     _validate_cron(merged)
+    _validate_steps(merged)
     now = datetime.now(timezone.utc)
     nxt = _compute_next(merged, now) if any(k in body for k in ("kind", "cron", "interval_s", "timezone", "enabled")) else None
     row = store.update_job(job_id, body, nxt)
