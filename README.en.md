@@ -9,6 +9,22 @@ The thin scheduling kernel of ZebraOps: fires HTTP requests on schedule, records
 - No business logic: work bodies live in the target services; the scheduler reads no business tables.
 - No orchestration engine beyond sequential steps; no drag-and-drop designer, no distributed sharding, no cross-datacenter standby.
 
+<!-- zebra-platform-map: identical in all 10 repos; change one, change them all -->
+> **One service of the ZebraOps platform.** Website <https://web.zops.org.cn> · Docs <https://web.zops.org.cn/docs.html> · One-command full demo: [ZebraDemo](https://gitlab.com/zebra-ops/zebraops)
+
+| Service | Responsibility | Port |
+| --- | --- | --- |
+| [ZebraGateway](https://gitlab.com/zebra-ops/zebra-gateway) | Single entry: JWT auth, dynamic routes, allowlist, access log | 4121 |
+| [ZebraRBAC](https://gitlab.com/zebra-ops/zebra-rbac) | Users, departments, roles, permission points, menu tree | 4122 |
+| [ZebraCICD](https://gitlab.com/zebra-ops/zebra-cicd) | Applications, builds, releases, K8s clusters and hosts | 4123 |
+| [ZebraRAG](https://gitlab.com/zebra-ops/zebra-rag) | Knowledge base, chunking, retrieval, evaluation | 4124 |
+| [ZebraAgent](https://gitlab.com/zebra-ops/zebra-agent) | Agent, MCP tool surface, XiaoMa assistant | 4125 |
+| [ZebraAlert](https://gitlab.com/zebra-ops/zebraalert) | Alert ingest, normalize, noise control, on-call, incidents | 4127 |
+| [**ZebraJob**](https://gitlab.com/zebra-ops/zebrajob) | Scheduler kernel, multi-step orchestration, approvals, retries | 4128 |
+| [ZebraAdmin](https://gitlab.com/zebra-ops/zebra-admin) | Web console (React, the only frontend) | 4120 |
+| [ZebraWeb](https://gitlab.com/zebra-ops/zebraweb) | Website (static single page, bilingual) | 5173 |
+| [ZebraDemo](https://gitlab.com/zebra-ops/zebraops) | Demo stack orchestration + project overview | 8080 |
+
 ## 🧭 Part of ZebraOps
 
 [ZebraOps](https://github.com/ZebraOps/zebraops) is an AI-native operations platform built from ten repositories; ZebraJob is the scheduler they share. ZebraAlert drives its probe tick and digest through it, ZebraAgent launches runbooks, ZebraCICD runs timed releases, and ZebraAdmin renders job / approval / run pages at `/jobs`.

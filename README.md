@@ -9,6 +9,22 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 - 不做编排引擎：多步骤、依赖、审批、回滚属于 ZebraAgent 的 runbook（预案库），ZebraJob 只负责「按计划启动 runbook」。
 - 不做可视化拖拽、分布式分片、跨机房主备——没有对应场景。
 
+<!-- zebra-platform-map: 各仓库同一份，改一处要跟着改其余 9 个 -->
+> **ZebraOps 平台的一个服务。** 官网 <https://web.zops.org.cn> · 系统文档 <https://web.zops.org.cn/docs.html> · 一条命令起全套演示见 [ZebraDemo](https://gitlab.com/zebra-ops/zebraops)
+
+| 服务 | 职责 | 端口 |
+| --- | --- | --- |
+| [ZebraGateway](https://gitlab.com/zebra-ops/zebra-gateway) | 唯一入口：JWT 认证、动态路由、白名单、访问日志 | 4121 |
+| [ZebraRBAC](https://gitlab.com/zebra-ops/zebra-rbac) | 用户 / 部门 / 角色 / 权限点 / 菜单树 | 4122 |
+| [ZebraCICD](https://gitlab.com/zebra-ops/zebra-cicd) | 应用、构建、发布、K8s 集群与主机 | 4123 |
+| [ZebraRAG](https://gitlab.com/zebra-ops/zebra-rag) | 知识库、切片、检索、评测 | 4124 |
+| [ZebraAgent](https://gitlab.com/zebra-ops/zebra-agent) | 智能体、MCP 工具面、小马助手 | 4125 |
+| [ZebraAlert](https://gitlab.com/zebra-ops/zebraalert) | 告警接入、归一、降噪、值班、事件 | 4127 |
+| [**ZebraJob**](https://gitlab.com/zebra-ops/zebrajob) | 调度内核、多步编排、审批、重试 | 4128 |
+| [ZebraAdmin](https://gitlab.com/zebra-ops/zebra-admin) | 控制台（React，唯一前端） | 4120 |
+| [ZebraWeb](https://gitlab.com/zebra-ops/zebraweb) | 官网（静态单页，双语） | 5173 |
+| [ZebraDemo](https://gitlab.com/zebra-ops/zebraops) | 演示栈编排 + 项目总览 | 8080 |
+
 ## 📊 现状
 
 | 能力 | 说明 |
@@ -404,6 +420,16 @@ abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
    生产现在用 ASCII 用户名；将来要支持中文名得改成按工号/ID。
 9. **过期审批没有 TTL**：`job_approvals` 里已有 114 条 expired（3 天内），越积越多。
 
+
+## 🧪 测试
+
+```bash
+python -m pytest tests -q      # 35 passed
+```
+
+覆盖的是机制而不是接口连通性：5 段 cron 解析、风险定档（GET 0 / DELETE +3 / 生产 +1 / 批量 +1）、
+审批按业务域路由、并发组三条约束（同组同名、组内不审批、组内不可收回）、步骤级重试只在瞬时错误上生效、
+并发策略（跳过 / 排队 / 替代）。
 ## 🔗 与其它项目的关系
 
 ```
