@@ -212,6 +212,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="ZebraJob", version="0.1.0", lifespan=lifespan)
 
+# Prometheus 指标（/metrics，仅本机 127.0.0.1 可达）
+from .metrics import setup_metrics  # noqa: E402
+
+setup_metrics(app, "zebra-job")
+
 
 # ---------------------------------------------------------------- 健康与状态
 @app.get("/job/health")
