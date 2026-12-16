@@ -405,6 +405,17 @@ abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
 **升级提醒走告警通道而不是只写日志**：日志没人盯，值班看的是告警中心；同一条通道
 才能被静默、被升级、被统计。
 
+## 📈 可观测性（Prometheus 指标）
+
+`GET /metrics` 暴露 Prometheus 文本格式指标。只绑 `127.0.0.1`，由内网监控栈
+（VictoriaMetrics）抓取，**故意不加鉴权**——但要保证别把端口暴露出去。
+
+- `zebra_http_requests_total{service,method,route,status}` —— `route` 是**路由模板**
+  （`/api/users/{id}`），未匹配记 `__unmatched__`；带 ID 的真实路径绝不能当标签（基数爆炸）
+- `zebra_http_request_duration_seconds{service,method,route}` —— Histogram
+
+健康检查路径是 `/job/health`（不是 `/health`）。
+
 ## 📌 已知限制（诚实清单）
 
 1. **编排是「顺序 + 并发组 + 单步条件 + 审批 + 失败中止」**：并发用「连续同名 `group`」表达，
