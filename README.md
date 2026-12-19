@@ -2,28 +2,28 @@
 
 [English](./README.en.md) | 中文
 
-ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、执行留痕。
+ZebraOps 的**薄调度与轻量编排内核**：到点触发、多步编排、风险定档审批、失败重试、并发控制、执行留痕。
 
-**边界（刻意做窄）**：ZebraJob 只负责「按计划把请求打出去」。
-- 不做业务逻辑：任务体在各业务服务（HTTP 接口 / 内部函数），调度器不碰数据库业务表。
-- 不做编排引擎：多步骤、依赖、审批、回滚属于 ZebraAgent 的 runbook（预案库），ZebraJob 只负责「按计划启动 runbook」。
-- 不做可视化拖拽、分布式分片、跨机房主备——没有对应场景。
+**边界（刻意做窄）**：ZebraJob 只负责「按计划、按顺序与门禁把请求打出去」，不承载具体业务语义。
+- 不做业务逻辑：任务体在各业务服务（HTTP 接口 / 内建维护函数），调度器不读写任何业务服务表。
+- 不做重型通用 DAG 引擎：仅提供轻量运维编排（顺序步骤 + 同名连续并发组 `group` + `when` 条件 + `verify` 验证门禁 + 多人风险定档人工审批），不做可视化拖拽 DAG、循环分支、分布式分片或跨机房主备。
 
-<!-- zebra-platform-map: 各仓库同一份，改一处要跟着改其余 9 个 -->
-> **ZebraOps 平台的一个服务。** 官网 <https://zops.org.cn> · 系统文档 <https://zops.org.cn/docs> · 一条命令起全套演示见 [ZebraDemo](https://github.com/ZebraOps/zebraops)
+<!-- zebra-platform-map: 各仓库同一份，改一处要跟着改其余 10 个 -->
+> **ZebraOps 平台仓库导航（11 个公开仓，Apache-2.0）。** 官网 <https://zops.org.cn> · 系统文档 <https://zops.org.cn/docs> · 一条命令起全套演示见 [zebraops](https://github.com/ZebraOps/zebraops)（源仓 [ZebraDemo](https://github.com/ZebraOps/zebra-demo)）
 
-| 服务 | 职责 | 端口 |
+| 仓库 / 服务 | 职责 | 端口 |
 | --- | --- | --- |
 | [ZebraGateway](https://github.com/ZebraOps/zebra-gateway) | 唯一入口：JWT 认证、动态路由、白名单、访问日志 | 4121 |
 | [ZebraRBAC](https://github.com/ZebraOps/zebra-rbac) | 用户 / 部门 / 角色 / 权限点 / 菜单树 | 4122 |
 | [ZebraCICD](https://github.com/ZebraOps/zebra-cicd) | 应用、构建、发布、K8s 集群与主机 | 4123 |
 | [ZebraRAG](https://github.com/ZebraOps/zebra-rag) | 知识库、切片、检索、评测 | 4124 |
-| [ZebraAgent](https://github.com/ZebraOps/zebra-agent) | 智能体、MCP 工具面、小马助手 | 4125 |
+| [ZebraAgent](https://github.com/ZebraOps/zebra-agent) | 智能体控制面、MCP 工具面、小马助手 | 4125 / 4126 |
 | [ZebraAlert](https://github.com/ZebraOps/zebra-alert) | 告警接入、归一、降噪、值班、事件 | 4127 |
 | [**ZebraJob**](https://github.com/ZebraOps/zebra-job) | 调度内核、多步编排、审批、重试 | 4128 |
-| [ZebraAdmin](https://github.com/ZebraOps/zebra-admin) | 控制台（React，唯一前端） | 4120 |
-| [ZebraWeb](https://github.com/ZebraOps/zebra-web) | 官网（静态单页，双语） | 5173 |
-| [ZebraDemo](https://github.com/ZebraOps/zebraops) | 演示栈编排 + 项目总览 | 8080 |
+| [ZebraAdmin](https://github.com/ZebraOps/zebra-admin) | 管理控制台（React，唯一前端） | 4120 |
+| [ZebraWeb](https://github.com/ZebraOps/zebra-web) | 对外官网与系统文档（静态多页，双语） | — |
+| [ZebraDemo](https://github.com/ZebraOps/zebra-demo) | 一键演示栈源仓（13 容器编排、种子、验收） | 8080 (demo) |
+| [zebraops](https://github.com/ZebraOps/zebraops) | 项目门面、架构与运维总文档、同步演示栈 | — |
 
 ## 📊 现状
 
@@ -36,7 +36,7 @@ ZebraOps 的**薄调度内核**：到点触发、失败重试、并发控制、�
 | 参数化 | `{{var}}`（by-name 与手动执行都支持；审批挂起期间参数持久化） |
 | 审批 | 人工步骤、**多人批准**（同人不可重复计票、单否决）、**风险定档**（声明只能加严）、**超时分级**（升级→宽限→中止） |
 | 权限 | 审批身份取网关注入 `X-User-Name`；decide 仅高危角色 |
-| 运维 | 执行记录 TTL（`jobruns.prune`，保留 30 天）；失败/恢复/审批升级都进 ZebraAlert |
+| 运维 | 执行记录与审批记录 TTL（`jobruns.prune` 保留 30 天、`approvals.prune` 保留 90 天）；失败/恢复/审批升级都进 ZebraAlert |
 
 端口 4128（job-a）/ 4129（job-b）；经网关 `/job` 暴露。
 
@@ -137,6 +137,8 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 4128
 |---|---|---|
 | `noop` | 空任务 | 验证调度链路 |
 | `alert.prune` | 调 ZebraAlert `/alert/api/maintenance/prune?days=N` | 清理已恢复告警/事件/通知/探测记录 |
+| `jobruns.prune` | 清理 `job_runs` 历史记录 | 默认保留 30 天 |
+| `approvals.prune` | 清理终态 `job_approvals` 审批记录 | 默认保留 90 天，防止过期审批单无限堆积 |
 
 ## 📋 平台标准任务（调度收编）
 
@@ -191,8 +193,7 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' -d 
    「失败了还继续往下走」是自动化事故的头号来源（扩容失败还继续摘流量）。
 2. **动作成功 ≠ 效果达成**：只判 HTTP 200 不够，重要步骤要带 `verify`。
    实测：一个返回 200 的动作，验证期望 500 → 记为「验证失败 HTTP 200」。
-3. **人工审批节点不在这里**：审批属于 ZebraAgent 的 runbook 能力；
-   需要审批时，把「调 ZebraAgent 审批接口」作为一个 step，而不是在调度器里实现等待。
+3. **人工审批必须挂起留痕**：高危步骤前穿插 `type: "approval"` 节点，按受保护步骤自动计算风险定档与业务域审批人，未集齐票数前编排挂起并持久化上下文参数，严禁绕过。
 
 ## 🧭 审批按业务域路由
 
@@ -429,7 +430,7 @@ abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
    退避已改成指数（5→10→20→40s，封顶 300s），但总量仍需人估。
 8. **审批路由按显示名匹配**：中文名走 HTTP 头有编码风险（`X-User-Name` 需 ASCII），
    生产现在用 ASCII 用户名；将来要支持中文名得改成按工号/ID。
-9. **过期审批没有 TTL**：`job_approvals` 里已有 114 条 expired（3 天内），越积越多。
+9. **审批记录采用统一全局 TTL**：终态审批单（`approved` / `rejected` / `expired`）由内建任务 `approvals.prune` 统一按全局窗口（默认 90 天）定期清理，不支持按业务域分别配置保留时长。
 
 
 ## 🧪 测试
@@ -457,10 +458,12 @@ ZebraJob（调度）──HTTP──► ZebraAlert（探测 tick / 摘要 / 清�
 
 ## 🔗 相关仓库
 
-私有 GitLab（ZebraOps 组）：
+GitHub [`ZebraOps`](https://github.com/ZebraOps) 组织（11 个公开仓库，Apache-2.0）：
 
 | 仓库 | 角色 |
 |---|---|
+| [zebraops](https://github.com/ZebraOps/zebraops) | 项目门面 + 平台总文档 + 同步演示栈 |
+| [zebra-demo](https://github.com/ZebraOps/zebra-demo) | 一键演示栈源仓（13 容器编排 / 种子 / 验收） |
 | [zebra-admin](https://github.com/ZebraOps/zebra-admin) | 前端控制台 |
 | [zebra-gateway](https://github.com/ZebraOps/zebra-gateway) | 网关（鉴权 + 反代） |
 | [zebra-rbac](https://github.com/ZebraOps/zebra-rbac) | 身份与权限中心 |
@@ -469,5 +472,4 @@ ZebraJob（调度）──HTTP──► ZebraAlert（探测 tick / 摘要 / 清�
 | [zebra-agent](https://github.com/ZebraOps/zebra-agent) | AI 层：MCP 工具面 + 小马助手 |
 | [zebra-alert](https://github.com/ZebraOps/zebra-alert) | 告警接入与响应 |
 | [zebra-job](https://github.com/ZebraOps/zebra-job) | 调度与编排（本仓库） |
-| [zebra-ops](https://github.com/ZebraOps/zebraops) | 项目门面 + 一键演示栈 |
-| [zebra-web](https://github.com/ZebraOps/zebra-web) | 官网 |
+| [zebra-web](https://github.com/ZebraOps/zebra-web) | 对外官网与系统文档 |

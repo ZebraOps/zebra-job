@@ -7,27 +7,28 @@ The thin scheduling kernel of ZebraOps: fires HTTP requests on schedule, records
 **Deliberately narrow.** ZebraJob decides *when* a request goes out and *in what order* — never *what* it does.
 
 - No business logic: work bodies live in the target services; the scheduler reads no business tables.
-- No orchestration engine beyond sequential steps; no drag-and-drop designer, no distributed sharding, no cross-datacenter standby.
+- No heavy DAG workflow engine: supports lightweight multi-step orchestration (sequential steps, contiguous parallel `group`s, `when` conditions, `verify` gates, and risk-tiered human approvals), with no drag-and-drop DAG designer, loops, distributed sharding, or cross-datacenter standby.
 
-<!-- zebra-platform-map: identical in all 10 repos; change one, change them all -->
-> **One service of the ZebraOps platform.** Website <https://zops.org.cn> · Docs <https://zops.org.cn/docs> · One-command full demo: [ZebraDemo](https://github.com/ZebraOps/zebraops)
+<!-- zebra-platform-map: identical in all 11 repos; change one, change them all -->
+> **ZebraOps platform map (11 public repos, Apache-2.0).** Website <https://zops.org.cn> · Docs <https://zops.org.cn/docs> · One-command full demo: [zebraops](https://github.com/ZebraOps/zebraops) (source: [ZebraDemo](https://github.com/ZebraOps/zebra-demo))
 
-| Service | Responsibility | Port |
+| Repo / Service | Responsibility | Port |
 | --- | --- | --- |
 | [ZebraGateway](https://github.com/ZebraOps/zebra-gateway) | Single entry: JWT auth, dynamic routes, allowlist, access log | 4121 |
 | [ZebraRBAC](https://github.com/ZebraOps/zebra-rbac) | Users, departments, roles, permission points, menu tree | 4122 |
 | [ZebraCICD](https://github.com/ZebraOps/zebra-cicd) | Applications, builds, releases, K8s clusters and hosts | 4123 |
 | [ZebraRAG](https://github.com/ZebraOps/zebra-rag) | Knowledge base, chunking, retrieval, evaluation | 4124 |
-| [ZebraAgent](https://github.com/ZebraOps/zebra-agent) | Agent, MCP tool surface, XiaoMa assistant | 4125 |
+| [ZebraAgent](https://github.com/ZebraOps/zebra-agent) | Agent control plane, MCP tool surface, XiaoMa assistant | 4125 / 4126 |
 | [ZebraAlert](https://github.com/ZebraOps/zebra-alert) | Alert ingest, normalize, noise control, on-call, incidents | 4127 |
 | [**ZebraJob**](https://github.com/ZebraOps/zebra-job) | Scheduler kernel, multi-step orchestration, approvals, retries | 4128 |
 | [ZebraAdmin](https://github.com/ZebraOps/zebra-admin) | Web console (React, the only frontend) | 4120 |
-| [ZebraWeb](https://github.com/ZebraOps/zebra-web) | Website (static single page, bilingual) | 5173 |
-| [ZebraDemo](https://github.com/ZebraOps/zebraops) | Demo stack orchestration + project overview | 8080 |
+| [ZebraWeb](https://github.com/ZebraOps/zebra-web) | Public website & system docs (static multi-page, bilingual) | — |
+| [ZebraDemo](https://github.com/ZebraOps/zebra-demo) | One-command demo stack source (13 containers, seed, acceptance) | 8080 (demo) |
+| [zebraops](https://github.com/ZebraOps/zebraops) | Project front door, operations & governance docs, synced demo stack | — |
 
 ## 🧭 Part of ZebraOps
 
-[ZebraOps](https://github.com/ZebraOps/zebraops) is an AI-native operations platform built from ten repositories; ZebraJob is the scheduler they share. ZebraAlert drives its probe tick and digest through it, ZebraAgent launches runbooks, ZebraCICD runs timed releases, and ZebraAdmin renders job / approval / run pages at `/jobs`.
+[ZebraOps](https://github.com/ZebraOps/zebraops) is an AI-native operations platform built from eleven public repositories; ZebraJob is the scheduler they share. ZebraAlert drives its probe tick and digest through it, ZebraAgent launches runbooks, ZebraCICD runs timed releases, and ZebraAdmin renders job / approval / run pages at `/jobs`.
 
 ## ❓ Why this exists
 
@@ -41,8 +42,8 @@ Three components each carried a private timer loop — the alert probe tick, the
 | Multi-replica | `job_locks` lease elects one leader; `next_run_at` claim blocks double runs; takeover after the TTL |
 | Concurrency | `forbid` (record `skipped`), `allow`, `replace` (mark the old run `skipped`) |
 | Execution | `http` / `internal` targets (`noop`, `alert.prune`, `jobruns.prune`, `approvals.prune`); `max_retries` (0–10) re-runs the job, one `job_runs` row per attempt |
-| Step retry | `retries` (0–5) + `retry_backoff_s` (0–300) retries one step; transient failures only |
-| Steps | sequential; `method` / `headers` / `body` / `expect_status`; `verify` gate; `on_failure` = `stop` / `continue` |
+| Step retry | `retries` (0–5) + `retry_backoff_s` (exponential backoff, capped at 300 s) retries one step; transient failures only |
+| Steps | sequential + contiguous parallel `group`; `method` / `headers` / `body` / `expect_status`; `verify` gate; `on_failure` = `stop` / `continue` |
 | Conditions | `when: {url, expect_status, contains}`; unmet = skip; `on_skip` = `continue` / `stop` |
 | Parameters | `{{var}}` in `target` / `body` / `headers` / prompt, persisted with the run |
 | Approvals | `min_approvals` 1–5, one-person-one-vote, single veto, per-vote audit; identity from gateway `X-User-Name` |
@@ -130,15 +131,15 @@ Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with
 
 ## 📌 Known limitations
 
-1. **Orchestration is sequential plus conditions plus approvals plus fail-fast.** No parallel branches, no loops, no cross-step dependencies.
+1. **Orchestration is sequential + contiguous parallel groups + single-step conditions + approvals + fail-fast.** Parallelism is expressed via contiguous steps sharing the same `group` name; there are no loops, arbitrary cross-step DAG dependencies, or visual DAG editors.
 2. **cron is 5 fields only.** No seconds, no 6-field form, no `L` / `W` / `#`.
 3. **`replace` only marks; it does not kill.** Python threads cannot be force-terminated, so the old run is marked `skipped` and runs on.
 4. **`catch_up` means "catch up once, immediately"**, not "replay every missed slot" — deliberately, to avoid a reload storm on restart.
 5. **Run output is truncated at 4 KB.** Large logs belong in the systems that produced them.
 6. **No per-job quota and no tenant isolation.** `jobs.tenant_id` is a placeholder and unused.
-7. **Step retries have no total budget and use a fixed backoff.** Ten steps with `retries=5` stretch a job sixfold, and a fixed interval makes retries collide again on an overloaded upstream.
+7. **Step retries have no job-wide total budget.** Backoff is exponential (`5 → 10 → 20 → 40 s`, capped at 300 s) and applies only to transient errors, but 10 steps × `retries=5` can still issue up to 60 requests in the worst case.
 8. **Approval routing matches display names.** Non-ASCII names in `X-User-Name` carry encoding risk (the header should be ASCII); production uses ASCII usernames, so CJK names need routing by employee ID.
-9. **Expired approvals have no TTL of their own**; the `approvals.prune` job keeps them from piling up.
+9. **Approval retention uses a single global TTL** — the built-in `approvals.prune` job reaps terminal approval records after 90 days by default, without per-domain retention policies.
 
 ## 📄 License
 
@@ -146,10 +147,12 @@ Apache License 2.0 — see [LICENSE](./LICENSE). Notices in [NOTICE](./NOTICE).
 
 ## 🔗 Related Repositories
 
-Private GitLab (`zebra-ops` group):
+GitHub [`ZebraOps`](https://github.com/ZebraOps) organization (11 public repositories, Apache-2.0):
 
 | Repo | Role |
 |---|---|
+| [zebraops](https://github.com/ZebraOps/zebraops) | Project front door, platform docs & synced demo stack |
+| [zebra-demo](https://github.com/ZebraOps/zebra-demo) | One-command demo stack source (13 containers / seed / acceptance) |
 | [zebra-admin](https://github.com/ZebraOps/zebra-admin) | Frontend console |
 | [zebra-gateway](https://github.com/ZebraOps/zebra-gateway) | Gateway (auth + reverse proxy) |
 | [zebra-rbac](https://github.com/ZebraOps/zebra-rbac) | Identity and permission centre |
@@ -158,5 +161,4 @@ Private GitLab (`zebra-ops` group):
 | [zebra-agent](https://github.com/ZebraOps/zebra-agent) | AI layer: MCP tool surface + assistant |
 | [zebra-alert](https://github.com/ZebraOps/zebra-alert) | Alert intake and response |
 | [zebra-job](https://github.com/ZebraOps/zebra-job) | Scheduler and orchestration (this repo) |
-| [zebra-ops](https://github.com/ZebraOps/zebraops) | Project front door + one-command demo stack |
-| [zebra-web](https://github.com/ZebraOps/zebra-web) | Marketing site |
+| [zebra-web](https://github.com/ZebraOps/zebra-web) | Public website & system docs |

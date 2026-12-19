@@ -448,39 +448,6 @@ INTERNAL_TASKS = {
 }
 
 
-# ---------------------------------------------------------------- 编排：顺序步骤
-def _step_http(step: dict, timeout: float, params: dict | None = None) -> tuple[bool, int | None, str, dict]:
-    """单步执行：先打 target，再（可选）打 verify 确认效果。"""
-    params = params or {}
-    url = _render(step.get("target") or "", params)
-    method = str(step.get("method") or "GET").upper()
-    headers = _render(step.get("headers") or {}, params)
-    body = _render(step.get("body") or {}, params)
-    out = {"step": step.get("name") or url, "url": url, "method": method}
-    with httpx.Client(timeout=timeout, follow_redirects=True) as c:
-        if method in ("GET", "DELETE"):
-            r = c.request(method, url, headers=headers)
-        else:
-            r = c.request(method, url, headers={**headers, "Content-Type": "application/json"},
-                          content=json.dumps(body, ensure_ascii=False))
-    out["status_code"] = r.status_code
-    expect = step.get("expect_status")
-    ok = (r.status_code == int(expect)) if expect is not None else (200 <= r.status_code < 300)
-    if not ok:
-        return False, r.status_code, f"HTTP {r.status_code}", out
-
-    verify = step.get("verify") or {}
-    if verify.get("url"):
-        with httpx.Client(timeout=timeout, follow_redirects=True) as c:
-            vr = c.get(verify["url"], headers=verify.get("headers") or {})
-        out["verify_status"] = vr.status_code
-        vexpect = verify.get("expect_status", 200)
-        vok = vr.status_code == int(vexpect) and (not verify.get("contains") or str(verify["contains"]) in vr.text)
-        if not vok:
-            return False, vr.status_code, f"验证失败 HTTP {vr.status_code}", out
-    return True, r.status_code, "", out
-
-
 def _run_http(job: dict, params: dict | None = None) -> tuple[bool, int | None, str, dict]:
     """单目标任务的执行（非编排模式）。
 
