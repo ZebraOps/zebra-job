@@ -36,9 +36,9 @@ ZebraOps 的**薄调度与轻量编排内核**：到点触发、多步编排、�
 | 参数化 | `{{var}}`（by-name 与手动执行都支持；审批挂起期间参数持久化） |
 | 审批 | 人工步骤、**多人批准**（同人不可重复计票、单否决）、**风险定档**（声明只能加严）、**超时分级**（升级→宽限→中止） |
 | 权限 | 审批身份取网关注入 `X-User-Name`；decide 仅高危角色 |
-| 运维 | 执行记录与审批记录 TTL（`jobruns.prune` 保留 30 天、`approvals.prune` 保留 90 天）；失败/恢复/审批升级都进 ZebraAlert |
+| 运维 | 执行记录与审批记录 TTL（`jobruns.prune` 默认保留 30 天并顺带清理超期非 pending 审批单；`approvals.prune` 函数默认 30 天，自动补建的 `approvals.prune-daily` 传 `days=90`）；陈旧机器告警判死（`alert.stale`）；失败/恢复/审批升级都进 ZebraAlert |
 
-端口 4128（job-a）/ 4129（job-b）；经网关 `/job` 暴露。
+默认端口 4128（`job-a`；本地做多副本选主测试时可在 4129 起第二副本 `job-b`）；经网关 `/job` 暴露。
 
 
 
@@ -65,26 +65,36 @@ ZebraOps 的**薄调度与轻量编排内核**：到点触发、多步编排、�
 
 ## 🗄️ 数据模型
 
-| 表 | 用途 |
+| 表 / 视图 | 用途 |
 |---|---|
-| `jobs` | 任务定义：cron/interval/once、目标、超时、重试、并发/错过策略、下次执行时间 |
-| `job_runs` | 每次执行的记录：实例、scheduled_at、attempt、状态、耗时、输出、错误 |
-| `job_locks` | 选主租约 |
-| `v_job_health` | 24h 成功/失败计数（看板用） |
+| `jobs` | 任务定义：cron/interval/once、目标或 `steps`、超时、重试、并发/错过策略、下次执行时间 |
+| `job_runs` | 每次执行的记录：实例、scheduled_at、attempt、状态、耗时、输出、错误、`detail.params` |
+| `job_locks` | 行级选主租约（holder + expires_at） |
+| `job_approvals` | 人工审批单：风险定档人数、业务域快照 `approver_group`、投票明细 `votes`（`jsonb`）、超时升级与宽限状态 |
+| `job_approval_rules` | 审批按业务域路由规则（`host` / `method` / `job_name` / `keyword` 全 AND，按 `priority` 升序匹配） |
+| `v_job_health` | 24h 成功/失败计数视图（看板用） |
+| `v_pending_approvals` | 待处理审批单视图（关联任务名与到期/宽限信息） |
 
 ## 🔌 API
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/job/health` | 健康检查（含 DB） |
+| GET | `/job/health` | 健康检查（含 DB；**注意不是 `/health`**） |
+| GET | `/metrics` | Prometheus 文本指标 |
 | GET | `/job/api/status` | 当前实例、tick、leader 租约 |
-| GET/POST | `/job/api/jobs` | 列出 / 新建 |
-| PATCH/DELETE | `/job/api/jobs/{id}` | 修改（会重算下次执行时间）/ 删除 |
-| POST | `/job/api/jobs/{id}/run` | 立即执行一次（同步返回结果，排障用） |
+| GET/POST | `/job/api/jobs` | 列出 / 新建任务 |
+| PATCH/DELETE | `/job/api/jobs/{id}` | 修改（会重算下次执行时间）/ 删除任务 |
+| POST | `/job/api/jobs/{id}/run` | 立即执行一次（同步返回结果，请求体作为 `{{var}}` 注入） |
+| POST | `/job/api/jobs/by-name/{name}/run` | 按任务名立即执行（ZebraAlert 的 playbook 用这条，请求体作为 `{{var}}` 注入） |
 | GET | `/job/api/jobs/{id}/runs` | 该任务的执行记录 |
 | GET | `/job/api/runs` | 全局最近执行记录（带任务名） |
-| POST | `/job/api/jobs/by-name/{name}/run` | 按任务名立即执行（ZebraAlert 的 playbook 用这条） |
 | POST | `/job/api/tick` | 手动跑一次调度（会走选主与抢占） |
+| POST | `/job/api/risk/preview` | 评估 `steps[]` 风险分与最低审批人数（前端表单实时提示） |
+| GET | `/job/api/approvals` | 审批列表（默认 `status=pending` 查 `v_pending_approvals`，支持 `approved\|rejected\|expired`） |
+| POST | `/job/api/approvals/{id}/decide` | 提交审批投票（同人重投返 409；单票否决即中止；凑够票数自动恢复执行） |
+| GET/PUT | `/job/api/approval-rules` | 列出 / 新建或覆盖业务域审批路由规则 |
+| DELETE | `/job/api/approval-rules/{name}` | 按规则名删除业务域审批路由规则 |
+| POST | `/job/api/approval-rules/preview` | 试算某步骤会命中哪条审批路由规则与审批人名单 |
 
 ### 示例：每 3 秒探一次告警平台健康
 
@@ -129,32 +139,37 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 4128
 | `ZEBRA_JOB_WORKERS` | 8 | 线程池大小 |
 | `ZEBRA_JOB_ALERT_URL` | `http://127.0.0.1:4127` | 失败信号送去哪（ZebraAlert） |
 | `ZEBRA_JOB_ALERT_TOKEN` | 空 | ZebraAlert 入站令牌 |
-| `ZEBRA_JOB_AUTOINIT` | 0 | 启动时自动建表 |
+| `ZEBRA_JOB_AUTOINIT` | 0 | 置 `1` 时启动自动执行 Alembic/SQL 建表，并幂等补建 3 条每日 TTL 清理任务（`alert.prune-daily` / `jobruns.prune-daily` / `approvals.prune-daily`） |
+| `ZEBRA_JOB_SEED_DEMO` | 0 | 置 `1`（且须同时开启 `ZEBRA_JOB_AUTOINIT=1`）时，若库内尚无任务则自动种入 3 条演示标准任务（`alert.probe.tick` / `alert.escalate` / `alert.digest-daily`） |
 
 ## 📦 内建任务
 
 | target | 作用 | 说明 |
 |---|---|---|
 | `noop` | 空任务 | 验证调度链路 |
-| `alert.prune` | 调 ZebraAlert `/alert/api/maintenance/prune?days=N` | 清理已恢复告警/事件/通知/探测记录 |
-| `jobruns.prune` | 清理 `job_runs` 历史记录 | 默认保留 30 天 |
-| `approvals.prune` | 清理终态 `job_approvals` 审批记录 | 默认保留 90 天，防止过期审批单无限堆积 |
+| `alert.prune` | 调 ZebraAlert `POST /alert/api/maintenance/prune?days=N` | 清理已恢复告警/事件/通知/探测记录（默认 `days=30`） |
+| `alert.stale` | 调 ZebraAlert `POST /alert/api/maintenance/stale?hours=72&force=true&dry=false&kinds=job_failure,probe` | 陈旧机器告警（`job_failure` / `probe`）自动判死，避免事件长期无法自动关闭 |
+| `jobruns.prune` | 清理终态 `job_runs` 历史记录（同时清理同窗口前的非 pending `job_approvals`） | 代码与默认每日任务均为 `days=30`（保留 `running` / `blocked`） |
+| `approvals.prune` | 专门清理终态 `job_approvals`（`approved` / `rejected` / `expired`） | 代码函数默认 `days=30`；`_seed_ttl_jobs()` 补建的 `approvals.prune-daily` 显式传 `{"days": 90}`（注：若同时启用 `jobruns.prune-daily` 的 30 天窗口，超 30 天的非 pending 审批单也会被其一并回收） |
 
 ## 📋 平台标准任务（调度收编）
 
-原本散在 ZebraAlert 里的两处定时线程（探测 tick 5s、升级扫描 30s）已收编为 ZebraJob 任务，
+原本散在 ZebraAlert 里的定时线程（探测 tick 5s、升级扫描 30s）及日常维护作业统一收编为 ZebraJob 任务，
 `ZEBRA_ALERT_INTERNAL_SCHED=0` 关掉内置线程，执行历史统一落在 `job_runs`。
 
 ```bash
-python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128   # 幂等，已存在的会跳过
+python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128   # 幂等注册 7 个标准任务，已存在的自动跳过
 ```
 
 | 任务 | 频率 | 目标 |
 |---|---|---|
-| `alert.probe.tick` | 5s | `POST /alert/api/probes/tick`（执行到期探测目标） |
-| `alert.escalate` | 30s | `POST /alert/api/escalate/run?minutes=10`（P0 未确认升级） |
-| `alert.prune-daily` | 每天 03:00 | 内建 `alert.prune`（清理已恢复告警/事件/通知/探测记录） |
-| `alert.health.ping` | 60s | `GET /alert/health`（平台自检，故障回落成告警） |
+| `alert.probe.tick` | 5s | HTTP `POST /alert/api/probes/tick`（执行到期探测目标） |
+| `alert.escalate` | 30s | HTTP `POST /alert/api/escalate/run?minutes=10`（P0 未确认升级） |
+| `alert.prune-daily` | 每天 03:00 | 内建 `alert.prune`（`days=30`，清理已恢复告警/事件/通知/探测记录） |
+| `alert.stale-daily` | 每天 03:20 | 内建 `alert.stale`（`hours=72, kinds=job_failure,probe`，陈旧机器告警判死） |
+| `jobruns.prune-daily` | 每天 03:30 | 内建 `jobruns.prune`（`days=30`，清理本服务历史执行与非 pending 审批记录） |
+| `alert.digest-daily` | 每天 09:00 | HTTP `POST /alert/api/digest/send?hours=24`（推送每日 P2 与抖动告警摘要） |
+| `alert.health.ping` | 60s | HTTP `GET /health`（探活 ZebraAlert `:4127/health`，故障回落成告警） |
 
 **为什么值得收编**：线程版调度「这一轮跑没跑、跑了多久、失败几次」在日志里翻；
 收编后每次执行都是一行 `job_runs`，带实例、attempt、耗时、输出。
@@ -408,8 +423,7 @@ abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
 
 ## 📈 可观测性（Prometheus 指标）
 
-`GET /metrics` 暴露 Prometheus 文本格式指标。只绑 `127.0.0.1`，由内网监控栈
-（VictoriaMetrics）抓取，**故意不加鉴权**——但要保证别把端口暴露出去。
+`GET /metrics` 暴露 Prometheus 文本格式指标。代码中**不加鉴权也不做来源 IP 校验**——宿主机运行请绑定 `--host 127.0.0.1`，容器运行请隔离在内部网络由监控栈（VictoriaMetrics）抓取，切勿将端口直接暴露到公网。
 
 - `zebra_http_requests_total{service,method,route,status}` —— `route` 是**路由模板**
   （`/api/users/{id}`），未匹配记 `__unmatched__`；带 ID 的真实路径绝不能当标签（基数爆炸）
@@ -430,18 +444,18 @@ abort    ：expired | escalated=false | 超时未审批（策略=直接中止）
    退避已改成指数（5→10→20→40s，封顶 300s），但总量仍需人估。
 8. **审批路由按显示名匹配**：中文名走 HTTP 头有编码风险（`X-User-Name` 需 ASCII），
    生产现在用 ASCII 用户名；将来要支持中文名得改成按工号/ID。
-9. **审批记录采用统一全局 TTL**：终态审批单（`approved` / `rejected` / `expired`）由内建任务 `approvals.prune` 统一按全局窗口（默认 90 天）定期清理，不支持按业务域分别配置保留时长。
+9. **审批记录采用统一全局 TTL**：`prune_approvals()` 代码默认 `days=30`，启动自动补建的 `approvals.prune-daily` 传 `{"days": 90}` 清理终态审批单（`approved` / `rejected` / `expired`），且 `jobruns.prune` 也会顺带清理超期（默认 30 天）的非 pending 审批记录；不支持按业务域分别配置保留时长。
 
 
 ## 🧪 测试
 
 ```bash
-python -m pytest tests -q      # 35 passed
+python -m pytest tests -q      # 35 passed（零数据库依赖，Windows/Linux 开箱即跑）
 ```
 
-覆盖的是机制而不是接口连通性：5 段 cron 解析、风险定档（GET 0 / DELETE +3 / 生产 +1 / 批量 +1）、
-审批按业务域路由、并发组三条约束（同组同名、组内不审批、组内不可收回）、步骤级重试只在瞬时错误上生效、
-并发策略（跳过 / 排队 / 替代）。
+覆盖的是机制而不是接口连通性：5 段 cron 解析（`Asia/Shanghai`）、风险定档（GET 0 / DELETE +3 / 生产 +1 / 批量 +1）、
+审批按业务域路由、并发组三条约束（**同名 `group` 必须连续**、组内不放审批节点、组内按原序号归档且已发请求不可撤回）、步骤级重试只在瞬时错误上生效、
+并发策略（`forbid` 跳过 / `allow` 允许并发 / `replace` 替代，无排队策略）。
 ## 🔗 与其它项目的关系
 
 ```

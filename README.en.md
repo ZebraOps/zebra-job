@@ -41,7 +41,7 @@ Three components each carried a private timer loop — the alert probe tick, the
 | Triggers | `cron` (5 fields, `Asia/Shanghai`), `interval`, `once`; misfire past the 120 s grace: `skip` / `run_once` / `catch_up` |
 | Multi-replica | `job_locks` lease elects one leader; `next_run_at` claim blocks double runs; takeover after the TTL |
 | Concurrency | `forbid` (record `skipped`), `allow`, `replace` (mark the old run `skipped`) |
-| Execution | `http` / `internal` targets (`noop`, `alert.prune`, `jobruns.prune`, `approvals.prune`); `max_retries` (0–10) re-runs the job, one `job_runs` row per attempt |
+| Execution | `http` / `internal` targets (`noop`, `alert.prune`, `alert.stale`, `jobruns.prune`, `approvals.prune`); `max_retries` (0–10) re-runs the job, one `job_runs` row per attempt |
 | Step retry | `retries` (0–5) + `retry_backoff_s` (exponential backoff, capped at 300 s) retries one step; transient failures only |
 | Steps | sequential + contiguous parallel `group`; `method` / `headers` / `body` / `expect_status`; `verify` gate; `on_failure` = `stop` / `continue` |
 | Conditions | `when: {url, expect_status, contains}`; unmet = skip; `on_skip` = `continue` / `stop` |
@@ -50,9 +50,9 @@ Three components each carried a private timer loop — the alert probe tick, the
 | Routing | `job_approval_rules` on host / method / job_name (glob) / keyword, all AND, lowest `priority` wins |
 | Risk headcount | derived from guarded steps; a declaration can only raise it |
 | Timeout | escalate → grace → expired, or abort; escalation posts a P1 `ApprovalOverdue` |
-| Alerting | failures post as `signal_kind=job_failure`, recovery as `resolved`; `alert.prune` / `jobruns.prune` / `approvals.prune` |
+| Alerting | failures post as `signal_kind=job_failure`, recovery as `resolved`; built-in maintenance tasks `alert.prune` / `alert.stale` / `jobruns.prune` / `approvals.prune` |
 
-Ports 4128 / 4129 (`job-a` / `job-b`), gateway `/job`.
+Default port `4128` (`job-a`; port `4129` / `job-b` is an optional second local replica used for leader-election testing), exposed via ZebraGateway at `/job`.
 
 ## 🏗️ Architecture
 
@@ -98,24 +98,35 @@ curl -X POST localhost:4128/job/api/jobs -H 'Content-Type: application/json' \
 | `ZEBRA_JOB_WORKERS` | 8 | Thread pool size |
 | `ZEBRA_JOB_ALERT_URL` | `http://127.0.0.1:4127` | Failure signals; empty disables |
 | `ZEBRA_JOB_ALERT_TOKEN` | empty | ZebraAlert inbound token |
-| `ZEBRA_JOB_AUTOINIT` | 0 | Schema and TTL jobs at startup |
+| `ZEBRA_JOB_AUTOINIT` | 0 | Run Alembic/SQL schema init and seed the 3 daily TTL prune jobs (`alert.prune-daily`, `jobruns.prune-daily`, `approvals.prune-daily`) at startup |
+| `ZEBRA_JOB_SEED_DEMO` | 0 | When `1` (with `ZEBRA_JOB_AUTOINIT=1`) and `jobs` is empty, seed 3 demo jobs (`alert.probe.tick`, `alert.escalate`, `alert.digest-daily`) |
 
-Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with `python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128`; tests run with `pytest tests/`.
+All **7** standard platform jobs (`alert.probe.tick`, `alert.escalate`, `alert.stale-daily`, `alert.prune-daily`, `jobruns.prune-daily`, `alert.digest-daily`, `alert.health.ping` → `GET /health`) seed idempotently with `python scripts/bootstrap_platform_jobs.py http://127.0.0.1:4128`; offline unit tests (35 tests, zero DB required) run with `python -m pytest tests -q`.
+
+> **Health check path warning**: the health endpoint is **`GET /job/health`** (there is **no** `GET /health` route on ZebraJob).
 
 ## 🔌 HTTP API
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/job/health`, `/job/api/status` | Liveness incl. DB; instance, leader |
+| GET | `/job/health`, `/job/api/status` | Liveness incl. DB (**not** `/health`); instance & leader lease |
+| GET | `/metrics` | Prometheus text metrics (`zebra_http_requests_total`, `zebra_http_request_duration_seconds`) |
 | GET/POST | `/job/api/jobs` | List / create |
 | PATCH/DELETE | `/job/api/jobs/{id}` | Update (recomputes `next_run_at`) / delete |
 | POST | `/job/api/jobs/{id}/run`, `/job/api/jobs/by-name/{name}/run` | Run now, sync; body becomes `{{var}}` |
 | GET | `/job/api/jobs/{id}/runs`, `/job/api/runs` | Runs per job; recent runs overall |
 | POST | `/job/api/tick` | One scheduler tick by hand |
 | POST | `/job/api/risk/preview` | Score `steps[]`, minimum approver count |
-| GET | `/job/api/approvals` | Pending, or `?status=approved\|rejected\|expired` |
+| GET | `/job/api/approvals` | Pending (`v_pending_approvals`), or `?status=approved\|rejected\|expired` |
 | POST | `/job/api/approvals/{id}/decide` | Vote; resumes at the threshold |
-| GET/PUT/DELETE | `/job/api/approval-rules` | List / upsert / delete; `/preview` dry-runs |
+| GET/PUT | `/job/api/approval-rules` | List / upsert domain approval routing rules |
+| DELETE | `/job/api/approval-rules/{name}` | Delete an approval routing rule by name |
+| POST | `/job/api/approval-rules/preview` | Dry-run which rule and approvers a step would match |
+
+## 🔐 Security Boundary & Observability
+
+- **Gateway security boundary (critical in production)**: `POST /job/api/approvals/{id}/decide` takes the approver identity from `ZebraGateway`-injected `X-User-Name` (and `X-User-Id`), which the gateway strips from client requests before injecting. When `X-User-Name` is absent (direct local access), ZebraJob falls back to `body.actor`. **Never expose `:4128` directly outside an internal network without `ZebraGateway`**, or callers could spoof `X-User-Name` / `actor` on approval decisions and trigger arbitrary HTTP jobs.
+- **Prometheus metrics (`GET /metrics`)**: exposes `zebra_http_requests_total{service,method,route,status}` (using route templates to prevent cardinality explosion) and `zebra_http_request_duration_seconds`. There is **no IP filter or auth check in code**, so bind `--host 127.0.0.1` on a host or keep `:4128` isolated on an internal network scraped only by VictoriaMetrics/Prometheus.
 
 ## 🧠 Design decisions
 
@@ -125,7 +136,7 @@ Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with
 
 **Approval headcount can only be raised.** The final count is `max(declared, risk requirement, matched rule's min_approvals)`: whoever fills the form does not decide how many people guard a production `DELETE`. The score is arithmetic — method (POST +1, PUT/PATCH +2, DELETE +3), production target +1, batch/bulk +1, internal action +2; ≤1 → one approver, 2 → two, ≥3 → three; `risk: low|medium|high` overrides it (0/2/3).
 
-**Blocking is easier than releasing.** One rejection ends the approval even if enough approvals were collected, and both votes stay on record. A person cannot vote twice (409, enforced in the database). A rule naming approvers admits only those (`*` or empty means unrestricted), with no superuser bypass, and the list is snapshotted into `job_approvals.approver_group` so later edits do not rewrite who was eligible.
+**Blocking is easier than releasing.** One rejection ends the approval even if enough approvals were collected, and both votes stay on record. A person cannot vote twice (`409`, enforced in application logic under a row-level `SELECT ... FOR UPDATE` lock inspecting `job_approvals.votes` `jsonb`). A rule naming approvers admits only those (`*` or empty means unrestricted), with no superuser bypass, and the list is snapshotted into `job_approvals.approver_group` so later edits do not rewrite who was eligible.
 
 **History is append-only.** Runs are never edited except to leave `running`; approvals keep every vote; rule edits do not reach backwards.
 
@@ -139,7 +150,7 @@ Platform jobs (probe tick, escalation scan, daily prunes) seed idempotently with
 6. **No per-job quota and no tenant isolation.** `jobs.tenant_id` is a placeholder and unused.
 7. **Step retries have no job-wide total budget.** Backoff is exponential (`5 → 10 → 20 → 40 s`, capped at 300 s) and applies only to transient errors, but 10 steps × `retries=5` can still issue up to 60 requests in the worst case.
 8. **Approval routing matches display names.** Non-ASCII names in `X-User-Name` carry encoding risk (the header should be ASCII); production uses ASCII usernames, so CJK names need routing by employee ID.
-9. **Approval retention uses a single global TTL** — the built-in `approvals.prune` job reaps terminal approval records after 90 days by default, without per-domain retention policies.
+9. **Approval retention uses a single global TTL** — `prune_approvals()` defaults to `days=30` in code while the auto-seeded `approvals.prune-daily` job passes `{"days": 90}` to reap terminal approval records (`approved` / `rejected` / `expired`), and `jobruns.prune` also cleans non-pending `job_approvals` older than its `days` threshold (30 days in `jobruns.prune-daily`); per-domain retention policies are not supported.
 
 ## 📄 License
 

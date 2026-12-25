@@ -12,6 +12,7 @@
 | `job_approvals` | 审批单（多级/多人/超时状态） |
 | `job_approval_rules` | 审批按业务域路由 |
 | `v_job_health` | 24h 成功/失败视图（看板） |
+| `v_pending_approvals` | 待处理审批单视图（关联任务名与到期/宽限状态） |
 
 ## 要点
 
@@ -19,4 +20,4 @@
 - 审批：同人不可重复计票、单否决、风险定档只能加严、超时升级→宽限→中止。
 
 
-> 平台级数据模型汇总见 `zebra-ops/docs/data-model.md`。
+> 平台级数据模型汇总见 `zebraops/docs/data-model.md`。
